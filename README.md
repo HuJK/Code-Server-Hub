@@ -46,14 +46,16 @@ sudo ./install.sh -hp=yes -hps=yes -pq=yes -st=yes -jph=yes -pip3=yes -c=yes -d=
 | c   | Install [cockpit](https://github.com/cockpit-project/cockpit)                  |9090|
 | d   | Install code-server-hub docker version. Use ```-d=podman``` to use rootful podman as container engine instead of docker. The chosen engine is recorded in ```/etc/code-server-hub/config.json``` |2087|
 | de  | Install container engine (docker, or podman when ```-d=podman```)，it will be skipped if already installed. ||
-| dn  | Install nvidia container support (nvidia-docker for docker, CDI spec for podman)，it will be skipped if already installed. ||
+| dn  | Install nvidia container support (CDI for both docker and podman)，it will be skipped if already installed. ||
+| di  | Image for CPU-only hosts, e.g. ```-di=minimal```, stored in ```config.json``` as ```image.cpu```. Default: keep the configured one, ```standard``` on a fresh install. ||
 | dp  | Install portainer，it will be skipped if already installed.     |9000|
 
 #### Container engine config: config.json
-The installer writes ```/etc/code-server-hub/config.json``` to record which container engine is used:
+The installer writes ```/etc/code-server-hub/config.json``` (local, not tracked by git, never overwritten by a re-install) to record which container engine and image are used:
 ```json
 {
   "engine": "podman",
+  "image": { "cpu": "standard", "gpu": null },
   "idmap": {
     "enable": true,
     "size": 1000000000,
@@ -63,18 +65,50 @@ The installer writes ```/etc/code-server-hub/config.json``` to record which cont
 }
 ```
 * ```engine```: ```docker``` or ```podman``` (rootful). All utility scripts (```util/engine.sh```, ```util/create_docker.py``` ...) read this file to decide which engine to call. Default is ```docker``` if the file is missing.
+* ```image```: image for user containers. ```cpu``` is used when containers can't use a GPU, ```gpu``` when they can. A value containing ```/``` or ```:``` is a full image reference (e.g. ```myrepo/myimage:1.0```), anything else a tag of ```whojk/code-server-hub-docker```. Missing / ```null```: ```Dockerfile/versions.json``` decides, i.e. the ```basicML``` tag matching the host CUDA version on GPU hosts, ```minimal``` otherwise. Don't edit ```Dockerfile/versions.json``` itself: it is tracked by git and a local edit breaks ```upgrade.sh```'s ```git pull``` (```upgrade.sh``` migrates such an edit into ```config.json```).
+* podman mode requires **podman >= 5.0**: older versions can't use idmapped mounts for our multi-extent uidmap and chown-copy the whole image once per user (slow first spawn + duplicated disk). podman has no official apt repo, so if the installed podman is missing or too old, ```install.sh``` installs a pinned [podman-static](https://github.com/mgoltzsche/podman-static) release (bundled crun/conmon/netavark) to ```/usr/local``` and creates the ```podman.socket``` systemd unit. The version is pinned in ```PODMAN_STATIC_VERSION``` at the top of ```install.sh```.
 * ```idmap```: podman only. Each container is started with ```--uidmap```/```--gidmap``` so that only the target user's own UID/GIDs inside ```passthrough_ranges``` are identity mapped; every other ID (including in-container root) is shifted by ```offset``` to a host range where no real account exists. So even root inside the container cannot access other users' files on shared mounts like ```/data```. Set ```"enable": false``` to disable.
 
-#### Per user GPU config: gpuuser.json
-Create ```/etc/code-server-hub/util/gpuuser.json``` (see ```util/example.gpuuser.json```) to limit which GPUs each user gets. The value is ```"all"```, or a list of GPU indices / UUIDs (empty list = no GPU):
-```json
-{
-  "*": [0, 1, 2, 3, 5, 6, 7],
-  "hujk": "all",
-  "cpuonlyuser": []
-}
+#### Security: docker mode vs podman mode
+**For multiple users use podman mode (with ```idmap``` enabled). Use docker mode only for a single user or fully trusted users.**
+
+* **docker mode: container root is host root (uid 0).** It keeps ```CAP_DAC_OVERRIDE```/```CAP_FOWNER```, so it ignores POSIX permissions and ACLs on every bind mount (```/data```, home directories), and with ```CAP_SETUID``` it can become any uid, so ACLs that grant "alice" can't tell alice from root pretending to be alice. Dropping those capabilities would also break installing packages inside the container. Files it writes on shared storage get whatever owner and mode it chooses: e.g. a setuid-root binary dropped into a home directory gives **host root** to whoever runs it on the host. ```userns-remap``` doesn't help: it is one mapping for the whole daemon and can't pass each user's own uid through.
+* ACLs can't fix this. SELinux (MCS categories) could confine container root but is impractical on Ubuntu, works per category instead of per uid and needs every file relabeled. AppArmor can restrict container root to paths, but inside allowed paths root can still do anything.
+* If you still run docker mode: mount ```/home``` and every other shared directory on the **host** with ```nosuid,nodev``` (```install.sh``` already does this for ```/data/local```). That is what stops the host escalation above. CDI mounts are also mounted ```nosuid,nodev``` inside the containers, but that only ignores setuid binaries and device nodes *inside* containers; it can't stop container root from creating them for use on the host. The non-CDI fallback (```--mount```) can't set these options.
+* **podman mode:** each container gets its own user namespace where only the user's own uid/gids are identity mapped (```idmap``` above). Container root maps to an unprivileged host uid with no account, so the host kernel enforces normal POSIX permissions and ACLs on shared storage even against container root, and a setuid binary it creates is only setuid to that unprivileged uid. Root inside the container can still install anything in its own image.
+
+#### Per user GPUs and mounts: conf_gpu.py / conf_storage.py
+Which GPUs and host directories each user's container gets is site policy, so it lives outside git tracking, as two optional Python files evaluated as root:
+
+| file (copy from) | function | returns |
+|---|---|---|
+| ```/etc/code-server-hub/conf_gpu.py``` (```example.conf_gpu.py```) | ```get_gpus(user)``` | ```"all"```, or a list of GPU indices / UUIDs (```[]``` = no GPU) |
+| ```/etc/code-server-hub/conf_storage.py``` (```example.conf_storage.py```) | ```get_mounts(user)``` | ```{"rw": [...], "ro": [...], "rro": [...]}```, entries ```"/path"``` or ```("/host", "/in/container")``` |
+
+```user``` has ```.name .uid .gid .gids .groups .home```. It's plain Python, so the policy can look at groups, call an external scheduler API, etc. (see the examples).
+```python
+def get_gpus(user):
+    if user.name == "hujk":
+        return "all"
+    if "cpuonly" in user.groups:
+        return []
+    return [0, 1, 2, 3, 5, 6, 7]
 ```
-```*``` is the default for users not listed. It is translated to ```--gpus``` for docker and to CDI ```--device nvidia.com/gpu=N``` for podman.
+* ```rw```: read-write. ```ro```: read-only, sub-mounts keep their own mode (```/data``` ro but ```/data/local``` rw). ```rro```: recursively read-only. Missing host paths are skipped with a warning. ```/etc/localtime```, the sock folder and the envs file are always mounted.
+* Missing file = default: all GPUs; ```rw``` ```/data/local``` + home, ```ro``` ```/data```. The legacy ```util/gpuuser.json``` / ```util/storageuser.json``` are still honoured by the default.
+* The files must be owned by root and not group/world writable (as must ```/etc/code-server-hub```), otherwise they are refused. If a function raises, the container is not started.
+
+**Changes apply without rebuilding images or restarting the daemon.** Each container is created with one stable per-user [CDI](https://github.com/cncf-tags/container-device-interface) device, ```--device code-server-hub.local/user=<username>```. ```util/user_cdi.py``` writes ```/etc/cdi/code-server-hub.json```, where that name expands to the user's GPUs and bind mounts, and docker / podman resolve CDI names every time a container starts. The policy of a user is evaluated again each time the hub starts their container; to push a change to running containers:
+```bash
+sudo python3 /etc/code-server-hub/util/user_cdi.py apply   # re-evaluate everyone, restart only the running containers that changed
+sudo python3 /etc/code-server-hub/util/user_cdi.py show    # current GPUs and mounts per user
+```
+Other users are not affected. ```apply --no-restart``` lets changes take effect at each container's next start; add ```--refresh``` after a driver upgrade or GPU change (```initgpu.service``` also does this at boot). If a user's policy raises during ```apply```, that user keeps the previous allocation.
+* Requires podman >= 5, or docker >= 25 with CDI enabled (default in recent releases; ```install.sh``` sets ```"features": {"cdi": true}``` in ```daemon.json```). Otherwise GPUs and mounts are fixed when the container is created.
+* CDI mounts are not listed by ```docker inspect```, use ```user_cdi.py show```.
+* Be careful with your own files in ```/etc/cdi``` / ```/var/run/cdi```: dockerd re-reads these dirs on every change, and some CDI parser bugs crash the **whole daemon** instead of rejecting the spec (docker 29.x panics on a one-character vendor or class name such as ```example.com/m```). Validate a spec before installing it, write it atomically (temp file not ending in ```.json```/```.yaml```, then ```mv```) as ```user_cdi.py``` does, and set ```"live-restore": true``` in ```daemon.json``` so containers keep running if dockerd dies.
+* Containers created before this feature keep their fixed GPUs and mounts (```user_cdi.py show``` marks them ```legacy```): recreate them once with ```util/delete_docker.py```.
+* A running container cannot change GPUs or mounts live; it must be restarted.
 
 ### If you want to install at your own server, this is the paramater I suggest.
 #### Minimal installatoin
@@ -215,20 +249,9 @@ Choose one image from following list
 
 If you want to build your own image, follow this link [https://github.com/HuJK/Code-Server-Hub/tree/master/Dockerfile](https://github.com/HuJK/Code-Server-Hub/tree/master/Dockerfile)
 
-Then  modify ```/etc/code-server-hub/util/create_docker.py```，locate line7 and line8, replace the name to your choose based on your hardware(CPU or GPU)
-```python
-image_name_cpu = "whojk/code-server-hub-docker:minimal"
-image_name_gpu = "whojk/code-server-hub-docker:basicML"
-```
-
-Line 51 will check nvidia-docker works or not. If it works, it will use ```image_name_gpu```, otherwise use ```image_name_cpu```
-```python3
-has_gpu = []
-image_name = image_name_cpu
-outs, errs = subprocess.Popen(["docker run --rm --gpus all nvidia/cuda:10.2-base nvidia-smi"], shell=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE).communicate()
-if len(outs) > 0:
-    has_gpu = ["--gpus", getGPUParam(username)]
-    image_name = image_name_gpu
+Then set it in ```/etc/code-server-hub/config.json```, see ```image``` in [Container engine config](#container-engine-config-configjson):
+```json
+"image": { "cpu": "whojk/code-server-hub-docker:minimal", "gpu": "myrepo/my-ml-image:1.0" }
 ```
 
 Link config file to nginx

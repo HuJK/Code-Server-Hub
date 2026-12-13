@@ -6,6 +6,7 @@ Type=oneshot
 ExecStartPre=nvidia-smi -pm ENABLED
 ExecStart=sh -c '/usr/bin/nvidia-ctk system create-dev-char-symlinks --create-all || true'
 ExecStart=sh -c 'mkdir -p /etc/cdi && /usr/bin/nvidia-ctk cdi generate --output=/etc/cdi/nvidia.yaml || true'
+ExecStart=sh -c '/usr/bin/python3 /etc/code-server-hub/util/user_cdi.py generate --refresh || true'
 TimeoutStopSec=5
 KillMode=mixed
 

@@ -1,3 +1,8 @@
 __pycache__/
 .ipynb_checkpoints/
 config.json
+# site specific policy, see example.conf_*.py
+/conf_gpu.py
+/conf_storage.py
+/util/gpuuser.json
+/util/storageuser.json

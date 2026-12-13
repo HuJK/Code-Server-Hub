@@ -1,5 +1,19 @@
 #!/bin/bash
 cd /etc/code-server-hub
+# migrate: old install.sh picked the CPU image by editing the tracked
+# Dockerfile/versions.json, which makes git pull fail once upstream changes
+# it. Move that choice to config.json and restore the file
+if ! git diff --quiet -- Dockerfile/versions.json 2>/dev/null; then
+    cpu_image=$(jq -r '."0" // empty' Dockerfile/versions.json 2>/dev/null)
+    [ -f config.json ] || echo '{}' > config.json
+    if [ -n "$cpu_image" ] && [ -z "$(jq -r '.image.cpu // empty' config.json)" ]; then
+        tmp_cfg=$(mktemp)
+        jq --arg i "$cpu_image" '.image.cpu = $i' config.json > "$tmp_cfg" && mv "$tmp_cfg" config.json
+        echo "Moved CPU image choice (${cpu_image}) from Dockerfile/versions.json to config.json"
+    fi
+    chmod 644 config.json
+    git checkout -- Dockerfile/versions.json
+fi
 git pull --no-edit
 export image_name=$(python3 util/get_docker_image_name.py)
 
@@ -50,5 +64,16 @@ if hash $ENGINE 2>/dev/null; then
     echo "$ENGINE installed, update container image"
     echo $ENGINE pull $image_name
     $ENGINE pull $image_name
+fi
+
+# per-user CDI spec (util/user_cdi.py): re-evaluate conf_gpu.py /
+# conf_storage.py for every user. initgpu.service links into this repo,
+# reload in case the unit changed
+systemctl daemon-reload || true
+python3 /etc/code-server-hub/util/user_cdi.py generate --refresh || echo "WARNING: failed to generate per-user CDI spec"
+if [[ $ENGINE == "docker" ]] && hash docker 2>/dev/null && ! docker info --format '{{json .CDISpecDirs}}' 2>/dev/null | grep -q '/etc/cdi'; then
+    echo "NOTE: docker CDI is disabled, GPUs and mounts stay fixed per container. To change them without"
+    echo "      recreating containers, set '\"features\": {\"cdi\": true}' in /etc/docker/daemon.json"
+    echo "      (docker >= 25) and restart docker once."
 fi
 /etc/code-server-hub/util/openresty/build/bin/openresty -s reload

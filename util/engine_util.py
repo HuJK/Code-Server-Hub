@@ -4,6 +4,8 @@
 import os
 import re
 import json
+import shutil
+import subprocess
 
 CONFIG_PATHS = [
     "/etc/code-server-hub/config.json",
@@ -26,9 +28,9 @@ def get_engine():
 def engine_cmd():
     engine = get_engine()
     if engine == "podman" and os.geteuid() != 0:
-        # rootful podman: non-root callers (www-data from openresty) go through
-        # the sudoers entry installed by install.sh
-        return ["sudo", "-n", "/usr/bin/podman"]
+        # rootful podman: non-root callers go through sudo. podman may live in
+        # /usr/bin (distro) or /usr/local/bin (static install), resolve by PATH
+        return ["sudo", "-n", "podman"]
     return [engine]
 
 SOCK_ROOT = "/etc/code-server-hub/sock/"
@@ -49,7 +51,7 @@ def validate_untrusted_args(username, sock_path, envs_path):
     return username, sock_path, envs_path
 
 def normalize_gpu_value(value):
-    # gpuuser.json value: "all", or a list of GPU indices / UUIDs
+    # get_gpus() / legacy gpuuser.json value: "all", or a list of GPU indices / UUIDs
     if isinstance(value, list):
         return value
     if isinstance(value, str):
@@ -60,9 +62,36 @@ def normalize_gpu_value(value):
         if v.startswith("device="):
             v = v[len("device="):]
         return [g for g in v.split(",") if g != ""]
-    raise ValueError("gpuuser.json: unsupported value: " + repr(value))
+    raise ValueError("unsupported GPU value: " + repr(value))
+
+def cdi_enabled():
+    # podman >= 5 always resolves CDI names. docker needs >= 25 with the cdi
+    # feature (on by default in recent releases), and must scan /etc/cdi
+    # where util/user_cdi.py writes the per-user spec
+    if get_engine() == "podman":
+        return True
+    try:
+        r = subprocess.run(engine_cmd() + ["info", "--format", "{{json .CDISpecDirs}}"],
+                           stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, timeout=60)
+        dirs = json.loads(r.stdout.strip() or "null") if r.returncode == 0 else None
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return False
+    return isinstance(dirs, list) and "/etc/cdi" in dirs
+
+def gpu_test_args():
+    # candidate arg lists to check that containers can use the GPUs at all
+    if shutil.which("nvidia-smi") is None:
+        return []
+    cands = []
+    if cdi_enabled():
+        cands.append(["--device", "nvidia.com/gpu=all"])
+    if get_engine() == "docker":
+        cands.append(["--gpus", "all"])
+    return cands
 
 def gpu_args(value):
+    # static GPU args, fixed at container creation. Only used when the
+    # per-user CDI device of util/user_cdi.py is unavailable
     gpus = normalize_gpu_value(value)
     if get_engine() == "podman":
         if gpus == "all":

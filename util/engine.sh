@@ -13,6 +13,6 @@ if [[ -f "$CONFIG_FILE" ]]; then
 fi
 
 if [[ "$ENGINE" == "podman" && "$(id -u)" -ne 0 ]]; then
-    exec sudo -n /usr/bin/podman "$@"
+    exec sudo -n podman "$@"
 fi
 exec "$ENGINE" "$@"

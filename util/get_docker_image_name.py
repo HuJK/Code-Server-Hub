@@ -1,47 +1,75 @@
 #!/usr/bin/python3
+# Print the image for user containers. Exit 0 if containers can use the GPUs
+# (create_docker.py then adds GPU args in its non-CDI fallback), else 1.
+#
+# Site choice lives in config.json (not tracked by git):
+#   "image": {"cpu": "standard", "gpu": null}
+# a value with "/" or ":" is a full image reference, anything else a tag of
+# IMAGE_REPO. Missing / null: Dockerfile/versions.json decides, i.e. the
+# CUDA-matched basicML tag on GPU hosts and its "0" entry on CPU hosts.
 import os
+import re
 import sys
-import itertools
-import subprocess
 import json
+import shutil
 import pathlib
-from pathlib import Path
+import subprocess
 
 os.chdir(pathlib.Path(__file__).parent.resolve())
 
 import engine_util
 
-image_name_base = "whojk/code-server-hub-docker:"
-image_name_tags = json.loads(open("../Dockerfile/versions.json").read())
+IMAGE_REPO = "whojk/code-server-hub-docker"
+IMAGE_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/:@-]*")
 
-all_versions_str = {}
-all_versions = []
-for version_str in image_name_tags.keys():
-    version = tuple(version_str.split("."))
-    all_versions_str[version] = version_str
-    all_versions += [version]
 
-all_versions = sorted(all_versions,reverse=True)
-#print(all_versions)
-#print(all_versions_str)
+def image_ref(value):
+    if not isinstance(value, str) or not IMAGE_RE.fullmatch(value):
+        raise ValueError("config.json image: invalid image {!r}".format(value))
+    if "/" in value or ":" in value:
+        return value
+    return IMAGE_REPO + ":" + value
 
-gpu_test_cmd = engine_util.engine_cmd() + ["run", "--rm"] + engine_util.gpu_args("all") + ["nvidia/cuda:11.8.0-base-ubuntu22.04", "nvidia-smi"]
-outs_c, errs = subprocess.Popen(gpu_test_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE).communicate()
-if len(outs_c) > 0:
-    outs , errs = subprocess.Popen(["nvidia-smi"], shell=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE).communicate()
-    if len(outs) > 0:
-        outs = outs.decode("utf8")
-        for outline in outs.split("\n"):
-            if "CUDA Version" in outline:
-                cuda_version = outline.split("CUDA Version:")[1]
-                cuda_version = cuda_version.split("|")[0].strip()
-                cuda_version = tuple(cuda_version.split("."))
-                #print(cuda_version)
-                for version in all_versions:
-                    if cuda_version >= version:
-                        print(image_name_base + image_name_tags[all_versions_str[version]])
-                        exit(0)
-                break
-print(image_name_base + image_name_tags["0"])
-exit(1)
 
+def version_key(v):
+    return tuple(int(x) for x in v.split("."))
+
+
+def gpu_usable():
+    for gpu_test_args in engine_util.gpu_test_args():
+        gpu_test_cmd = engine_util.engine_cmd() + ["run", "--rm"] + gpu_test_args + ["nvidia/cuda:11.8.0-base-ubuntu22.04", "nvidia-smi"]
+        outs, _ = subprocess.Popen(gpu_test_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE).communicate()
+        if len(outs) > 0:
+            return True
+    return False
+
+
+def host_cuda_version():
+    if shutil.which("nvidia-smi") is None:
+        return None
+    outs, _ = subprocess.Popen(["nvidia-smi"], stdout=subprocess.PIPE, stderr=subprocess.PIPE).communicate()
+    m = re.search(r"CUDA Version:\s*([0-9.]+)", outs.decode("utf8", "replace"))
+    return m.group(1) if m else None
+
+
+def main():
+    image_cfg = engine_util.get_config().get("image") or {}
+    with open("../Dockerfile/versions.json") as f:
+        versions = json.load(f)
+
+    if gpu_usable():
+        if image_cfg.get("gpu"):
+            print(image_ref(image_cfg["gpu"]))
+            return 0
+        cuda = host_cuda_version()
+        if cuda is not None:
+            for v in sorted((v for v in versions if v != "0"), key=version_key, reverse=True):
+                if version_key(cuda) >= version_key(v):
+                    print(image_ref(versions[v]))
+                    return 0
+    print(image_ref(image_cfg.get("cpu") or versions["0"]))
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

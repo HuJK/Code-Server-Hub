@@ -12,6 +12,8 @@ from pathlib import Path
 os.chdir(pathlib.Path(__file__).parent.resolve())
 
 import engine_util
+import user_cdi
+import user_policy
 engine = engine_util.get_engine()
 engine_cmd = engine_util.engine_cmd()
 if engine == "podman":
@@ -32,90 +34,6 @@ usergroupnames = subprocess.Popen(["id", "-Gn", username], stdout=subprocess.PIP
 usergroups = " ".join("{}:{}".format(gid, name) for gid, name in zip(usergroupids, usergroupnames))
 homedir =  subprocess.Popen(["bash", "-c", "echo ~" + username], stdout=subprocess.PIPE).communicate()[0].decode("utf8")[:-1]
 sock_fold = os.path.dirname(sock_path)
-gpuuser = {"*":"all"}
-if os.path.isfile("/etc/code-server-hub/util/gpuuser.json"):
-    gpuuser = json.loads(open("/etc/code-server-hub/util/gpuuser.json").read())
-
-base_storageuser = {"*":
-                       {
-                           "rw":["/data/local","__HOMEDIR__"],
-                           "ro":["/data"],
-                           "rro": ["/etc/localtime" , "__LOCALTIME__" , ["__ENVSPATH__","/etc/code-server-hub/ENVSFILE"]]
-                       }
-                      }
-removable_default_mounts = {"/data", "__HOMEDIR__"}
-storageuser = {}
-if os.path.isfile("/etc/code-server-hub/util/storageuser.json"):
-    storageuser = json.loads(open("/etc/code-server-hub/util/storageuser.json").read())
-
-def normalize_storage_entry(entry):
-    if isinstance(entry, list):
-        return tuple(entry)
-    return entry
-
-def denormalize_storage_entry(entry):
-    if isinstance(entry, tuple):
-        return list(entry)
-    return entry
-
-def merge_storage_config(base_config, override_config):
-    merged = {k: list(v) for k, v in base_config.items()}
-    remove_list = override_config.get("remove", [])
-    if not isinstance(remove_list, list):
-        raise ValueError("storageuser.json field 'remove' must be a list")
-    remove_set = set(remove_list)
-    invalid_removals = remove_set - removable_default_mounts
-    if invalid_removals:
-        raise ValueError(
-            "storageuser.json field 'remove' only supports /data and __HOMEDIR__, got: {}".format(
-                ", ".join(sorted(invalid_removals))
-            )
-        )
-
-    for mount_type, mount_list in merged.items():
-        merged[mount_type] = [
-            entry for entry in mount_list
-            if normalize_storage_entry(entry) not in remove_set
-        ]
-
-    add_config = override_config.get("add", {})
-    if not isinstance(add_config, dict):
-        raise ValueError("storageuser.json field 'add' must be an object")
-
-    for mount_type in ("rw", "ro", "rro"):
-        for entry in add_config.get(mount_type, []):
-            normalized_entry = normalize_storage_entry(entry)
-            existing_entries = {normalize_storage_entry(v) for v in merged[mount_type]}
-            if normalized_entry not in existing_entries:
-                merged[mount_type].append(denormalize_storage_entry(normalized_entry))
-
-    return merged
-
-def getStorage(username):
-    replace_vars = {"__HOMEDIR__": homedir , "__LOCALTIME__": str(Path("/etc/localtime").resolve()), "__ENVSPATH__": envs_path}
-    storagedata = {k: list(v) for k, v in base_storageuser["*"].items()}
-
-    if "*" in storageuser:
-        storagedata = merge_storage_config(storagedata, storageuser["*"])
-    if username in storageuser:
-        storagedata = merge_storage_config(storagedata, storageuser[username])
-
-    storagedata_processed = {}
-    for k, v_list in storagedata.items():
-        v_list_processed = []
-        for v_ext_in in v_list:
-            if type(v_ext_in) == list:
-                v_ext_in = [v_ext_in[0],v_ext_in[1]]
-            else:
-                v_ext_in = [v_ext_in,v_ext_in]
-            if v_ext_in[0] in replace_vars:
-                v_ext_in[0] = replace_vars[v_ext_in[0]]
-            if v_ext_in[1] in replace_vars:
-                v_ext_in[1] = replace_vars[v_ext_in[1]]
-            v_ext_in=tuple(v_ext_in)
-            v_list_processed += [v_ext_in]
-        storagedata_processed[k] = v_list_processed
-    return storagedata_processed["rw"], storagedata_processed["ro"], storagedata_processed["rro"]
 
 def makedirs_chmod(path, mode):
     # os.makedirs mode is masked by umask, chmod created dirs explicitly.
@@ -157,24 +75,27 @@ def get_docker_version():
 
 docker_version = get_docker_version() if engine == "docker" else None
 
-def getMountParam(username):
-    rw_folders, ro_folders, rro_folders = getStorage(username)
-    mount_options =  ["type=bind,source={s},target={d}".format(s=s,d=d) for s,d in rw_folders]
-    mount_options += ["type=bind,readonly,source={s},target={d}".format(s=s,d=d) for s,d in rro_folders]
+def mount_args(mounts):
+    # mounts: [(host_path, container_path, mode)], mode in rw / ro / rro
+    opts = {
+        "rw": "type=bind,source={s},target={d}",
+        "rro": "type=bind,readonly,source={s},target={d}",
+        "ro": "type=bind,readonly,source={s},target={d}",
+    }
     if engine == "docker" and docker_version >= (25,0,0):
-        mount_options += ["type=bind,readonly,bind-recursive=writable,source={s},target={d}".format(s=s,d=d) for s,d in ro_folders]
-    else:
-        mount_options += ["type=bind,readonly,source={s},target={d}".format(s=s,d=d) for s,d in ro_folders]
-    param_ret = []
-    for mount_opt in mount_options:
-        param_ret += ["--mount" , mount_opt]
-    return param_ret
+        # docker >= 25 makes readonly recursive, ro keeps sub-mounts as they are
+        opts["ro"] = "type=bind,readonly,bind-recursive=writable,source={s},target={d}"
+    args = []
+    for s, d, mode in mounts:
+        args += ["--mount", opts[mode].format(s=s, d=d)]
+    return args
 
-def getGPUParam(username):
-    # gpuuser.json value: "all", or a list of GPU indices / UUIDs
-    if username in gpuuser:
-        return engine_util.gpu_args(gpuuser[username])
-    return engine_util.gpu_args(gpuuser["*"])
+# plumbing mounts owned by this script, not by the user policy
+localtime_real = str(Path("/etc/localtime").resolve())
+fixed_mounts = [("/etc/localtime", "/etc/localtime", "rro")]
+if localtime_real != "/etc/localtime":
+    fixed_mounts.append((localtime_real, localtime_real, "rro"))
+fixed_mounts.append((envs_path, "/etc/code-server-hub/ENVSFILE", "rro"))
 
 with open(envs_path,"w") as envsF:
     envsF.write("SOCKPATH=" + sock_path + "\n")
@@ -192,17 +113,22 @@ except:
     pass
 
 
-has_gpu = []
-
-
 get_docker_image_name = subprocess.Popen(["python3 get_docker_image_name.py"], shell=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
 image_name, errs = get_docker_image_name.communicate()
 image_name = image_name.replace(b"\n",b"").decode("utf8")
 
-if get_docker_image_name.returncode == 0:
-    has_gpu = getGPUParam(username)
-
-#print(has_gpu)
+# GPUs and data mounts come from conf_gpu.py / conf_storage.py, see
+# util/user_policy.py. Preferred: one stable per-user CDI device, re-evaluated
+# here on every start and resolved by the engine at every container start, so
+# policy changes apply by restarting the container (util/user_cdi.py apply).
+# Fallback when the engine has no CDI: fixed at container creation.
+if user_cdi.ensure_user(username):
+    policy_param = user_cdi.device_args(username)
+else:
+    user = user_policy.get_user(username)
+    policy_param = mount_args(user_policy.get_mounts(user))
+    if get_docker_image_name.returncode == 0:
+        policy_param += engine_util.gpu_args(user_policy.get_gpus(user))
 
 def run_command(command):
     print("$ " + " ".join(command), flush=True)
@@ -221,7 +147,7 @@ run_command(stopc)
 stopc2 = ['sudo', '/etc/code-server-hub/util/close_docker.sh' , username]
 run_command(stopc2)
 
-runc = engine_cmd + ["run" ,"-it" ,"-d" , "--cap-add=SYS_PTRACE", "--security-opt", "seccomp=unconfined","--shm-size=" + shm_size , "--name" , "docker-"+username , "--hostname" , "docker-"+username ] + idmap_param + has_gpu + [ "-v" , sock_fold+":"+sock_fold] + getMountParam(username) +[image_name]
+runc = engine_cmd + ["run" ,"-it" ,"-d" , "--cap-add=SYS_PTRACE", "--security-opt", "seccomp=unconfined","--shm-size=" + shm_size , "--name" , "docker-"+username , "--hostname" , "docker-"+username ] + idmap_param + policy_param + [ "-v" , sock_fold+":"+sock_fold] + mount_args(fixed_mounts) +[image_name]
 run_command(runc)
 
 startc = engine_cmd + ["start" ,"docker-"+username]

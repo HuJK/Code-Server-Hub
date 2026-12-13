@@ -12,7 +12,14 @@ DOCKER="ASK"
 DOCKER_INSTALL="ASK"
 DOCKER_NVIDIA="ASK"
 DOCKER_PORTAINER="ASK"
-DOCKER_IMAGE="standard"
+# image for CPU-only hosts, stored in config.json ("image.cpu"). Empty: keep
+# the configured one, "standard" on a fresh install
+DOCKER_IMAGE=""
+# podman release used when no new-enough podman is installed. podman >= 5.0
+# is required: older containers/storage cannot use idmapped mounts for our
+# multi-extent uidmap and chown-copies the whole image once per user.
+PODMAN_STATIC_VERSION="v5.8.4"
+PODMAN_MIN_MAJOR=5
 
 for i in "$@"
 do
@@ -81,7 +88,7 @@ echo "Install docker version       = ${DOCKER} (yes/no/podman)"
 echo "Install container engine     = ${DOCKER_INSTALL}"
 echo "Install nvidia support       = ${DOCKER_NVIDIA}"
 echo "Install portainer            = ${DOCKER_PORTAINER}"
-echo "Docker image for code-server = ${DOCKER_IMAGE}"
+echo "Docker image for code-server = ${DOCKER_IMAGE:-(keep config.json, standard if unset)}"
 
 sleep 5
 
@@ -325,7 +332,12 @@ if [[ $DOCKER =~ [yYpP].* ]]; then
         ENGINE="podman"
     fi
     echo "Container engine = ${ENGINE}"
-    cp /etc/code-server-hub/example.config.json /etc/code-server-hub/config.json
+    # config.json holds local settings (not tracked by git): never overwrite it
+    if [ ! -f /etc/code-server-hub/config.json ]; then
+        cp /etc/code-server-hub/example.config.json /etc/code-server-hub/config.json
+    fi
+    tmp_cfg=$(mktemp)
+    jq --arg e "$ENGINE" '.engine = $e' /etc/code-server-hub/config.json > "$tmp_cfg" && mv "$tmp_cfg" /etc/code-server-hub/config.json
     chmod 644 /etc/code-server-hub/config.json
 
     mkdir -p /data/local
@@ -333,18 +345,70 @@ if [[ $DOCKER =~ [yYpP].* ]]; then
     export FSTAB_SECURE='/data/local /data/local                                                none nosuid,nodev,bind 0 0'
     grep -qxF "${FSTAB_SECURE}" /etc/fstab || echo "${FSTAB_SECURE}" >> /etc/fstab
 
-    if hash ${ENGINE} 2>/dev/null; then
-        echo "${ENGINE} installed, skip ${ENGINE} auto install"
+    install_podman_static() {
+        # podman has no official apt repo like docker's (the OBS kubic Ubuntu
+        # repo is discontinued), so install the pinned static release which
+        # bundles a matching crun/conmon/netavark/pasta
+        local tarname="podman-linux-${cpu_arch}"
+        wget -O "/tmp/${tarname}.tar.gz" "https://github.com/mgoltzsche/podman-static/releases/download/${PODMAN_STATIC_VERSION}/${tarname}.tar.gz"
+        local tmpd
+        tmpd=$(mktemp -d)
+        tar -xzf "/tmp/${tarname}.tar.gz" -C "$tmpd"
+        # remove the distro podman so PATH and systemd units point to one version
+        apt-get remove -y podman 2>/dev/null || true
+        cp -r "$tmpd/${tarname}/usr" /
+        # take only missing config files from the bundle's etc. NEVER copy its
+        # storage.conf: it forces mount_program=fuse-overlayfs (rootless
+        # tuning), which disables native-overlay idmapped mounts and brings
+        # back the copy-whole-image-per-user behaviour
+        mkdir -p /etc/containers
+        if [ ! -f /etc/containers/policy.json ]; then
+            cp "$tmpd/${tarname}/etc/containers/policy.json" /etc/containers/policy.json
+        fi
+        if [ ! -f /etc/containers/containers.conf ]; then
+            cp "$tmpd/${tarname}/etc/containers/containers.conf" /etc/containers/containers.conf
+        fi
+        rm -rf "$tmpd" "/tmp/${tarname}.tar.gz"
+        if grep -qsE "^[[:space:]]*mount_program" /etc/containers/storage.conf 2>/dev/null; then
+            echo "WARNING: /etc/containers/storage.conf sets mount_program (fuse-overlayfs):"
+            echo "         this disables idmapped mounts and podman will copy the whole image once per user."
+        fi
+        hash -r
+        podman --version
+    }
+
+    ENGINE_NEED_INSTALL="no"
+    if [[ $ENGINE == "podman" ]]; then
+        if hash podman 2>/dev/null; then
+            podman_major=$(podman --version | grep -oE '[0-9]+' | head -1)
+            if [[ ${podman_major:-0} -ge ${PODMAN_MIN_MAJOR} ]]; then
+                echo "$(podman --version) installed, skip podman auto install"
+            else
+                echo "$(podman --version) is too old: podman >= ${PODMAN_MIN_MAJOR} is required,"
+                echo "older versions copy the whole image once per user (no idmapped mount support for multi-extent uidmap)."
+                ENGINE_NEED_INSTALL="yes"
+            fi
+        else
+            ENGINE_NEED_INSTALL="yes"
+        fi
     else
+        if hash docker 2>/dev/null; then
+            echo "Docker installed, skip docker auto install"
+        else
+            ENGINE_NEED_INSTALL="yes"
+        fi
+    fi
+
+    if [[ $ENGINE_NEED_INSTALL == "yes" ]]; then
         echo "=========================================================================="
         while true; do
             if [[ ! $DOCKER_INSTALL =~ [yYnN].* ]]; then
-                read -p "${ENGINE} not detected. Dou you want to install ${ENGINE} now? (Yes/No/Abort)" DOCKER_INSTALL
+                read -p "${ENGINE} not detected or too old. Dou you want to install ${ENGINE} now? (Yes/No/Abort)" DOCKER_INSTALL
             fi
             case $DOCKER_INSTALL in
                 [Yy]* )
                     if [[ $ENGINE == "podman" ]]; then
-                        apt-get install -y podman
+                        install_podman_static
                     else
                         apt-get install -y apt-transport-https ca-certificates curl gnupg-agent software-properties-common
                         curl https://get.docker.com | bash
@@ -365,9 +429,57 @@ if [[ $DOCKER =~ [yYpP].* ]]; then
         if ! grep -RqsE "^[[:space:]]*unqualified-search-registries" /etc/containers/registries.conf /etc/containers/registries.conf.d/ 2>/dev/null; then
             echo 'unqualified-search-registries = ["docker.io"]' > /etc/containers/registries.conf.d/10-docker-hub.conf
         fi
+        # prefer the crun bundled with the static install (a distro crun may be
+        # too old for the OCI spec podman 5 emits), and log to files because
+        # the static conmon is built without journald support
+        mkdir -p /etc/containers/containers.conf.d
+        cat > /etc/containers/containers.conf.d/50-code-server-hub.conf <<EOF
+[containers]
+log_driver = "k8s-file"
+
+[engine]
+runtime = "crun"
+
+[engine.runtimes]
+crun = ["/usr/local/bin/crun", "/usr/bin/crun"]
+EOF
+
         # podman.socket provides the docker-compatible API used by portainer.
         # www-data does not need any group/sudo access to the engine itself:
         # it can only run the entrypoints from util/install_sudoers.sh
+        # The static install ships no systemd units, create them if missing.
+        if ! systemctl list-unit-files podman.socket 2>/dev/null | grep -q "^podman.socket"; then
+            PODMAN_BIN=$(command -v podman)
+            cat > /etc/systemd/system/podman.service <<EOF
+[Unit]
+Description=Podman API Service
+Requires=podman.socket
+After=podman.socket
+Documentation=man:podman-system-service(1)
+
+[Service]
+Delegate=true
+Type=exec
+KillMode=process
+ExecStart=${PODMAN_BIN} system service
+
+[Install]
+WantedBy=default.target
+EOF
+            cat > /etc/systemd/system/podman.socket <<EOF
+[Unit]
+Description=Podman API Socket
+Documentation=man:podman-system-service(1)
+
+[Socket]
+ListenStream=%t/podman/podman.sock
+SocketMode=0660
+
+[Install]
+WantedBy=sockets.target
+EOF
+            systemctl daemon-reload
+        fi
         systemctl enable --now podman.socket || true
     fi
 
@@ -417,14 +529,13 @@ if [[ $DOCKER =~ [yYpP].* ]]; then
         done
     fi
 
-    # Nvidia container support: nvidia-docker for docker, CDI for podman
+    # Nvidia container support through CDI for both engines: each user's
+    # container gets a per-user CDI device (util/user_cdi.py) resolved at every
+    # container start, so GPU allocation changes need no image rebuild and no
+    # daemon restart
     if hash nvidia-smi 2>/dev/null; then
-        GPU_TEST_ARGS="--gpus all"
-        if [[ $ENGINE == "podman" ]]; then
-            GPU_TEST_ARGS="--device nvidia.com/gpu=all"
-        fi
-        { ${ENGINE} run --rm ${GPU_TEST_ARGS} nvidia/cuda:11.8.0-base-ubuntu22.04 nvidia-smi &&
-          echo "Nvidia container support installed, skip autoinstall"; } || {
+        { ${ENGINE} run --rm --device nvidia.com/gpu=all nvidia/cuda:11.8.0-base-ubuntu22.04 nvidia-smi &&
+          echo "Nvidia container support (CDI) installed, skip autoinstall"; } || {
             echo "=========================================================================="
             while true; do
                 if [[ ! $DOCKER_NVIDIA =~ [yYnN].* ]]; then
@@ -442,23 +553,20 @@ if [[ $DOCKER =~ [yYpP].* ]]; then
                             sudo apt-get update && sudo apt-get install -y nvidia-container-toolkit nvidia-container-runtime
                         fi
                         echo 'ACTION=="add", DEVPATH=="/bus/pci/drivers/nvidia", RUN+="/usr/bin/nvidia-ctk system 	create-dev-char-symlinks --create-all"' > /lib/udev/rules.d/71-nvidia-dev-char.rules
-                        ln -s /etc/code-server-hub/util/initgpu.service  /etc/systemd/system/initgpu.service
+                        ln -sf /etc/code-server-hub/util/initgpu.service  /etc/systemd/system/initgpu.service
+                        systemctl daemon-reload
                         systemctl enable --now initgpu
-                        if [[ $ENGINE == "podman" ]]; then
-                            # podman consumes GPUs via CDI, no daemon config needed
-                            mkdir -p /etc/cdi
-                            nvidia-ctk cdi generate --output=/etc/cdi/nvidia.yaml
-                        else
+                        mkdir -p /etc/cdi
+                        nvidia-ctk cdi generate --output=/etc/cdi/nvidia.yaml
+                        if [[ $ENGINE == "docker" ]]; then
+                            # cgroupfs: keep GPU access across systemctl daemon-reload
+                            # features.cdi: needed by docker 25-27, default on in newer releases
                             daemon_json="/etc/docker/daemon.json"
-                            config_line='"exec-opts": ["native.cgroupdriver=cgroupfs"]'
-                            if [ -f "$daemon_json" ]; then
-                                tmp_file=$(mktemp)
-                                jq ". += { $config_line }" "$daemon_json" > "$tmp_file" && mv "$tmp_file" "$daemon_json"
-                                echo "Added config to $daemon_json"
-                            else
-                                echo "{ $config_line }" | sudo tee "$daemon_json" >/dev/null
-                                echo "Created $daemon_json"
-                            fi
+                            [ -s "$daemon_json" ] || echo '{}' > "$daemon_json"
+                            tmp_file=$(mktemp)
+                            jq '."exec-opts" = ["native.cgroupdriver=cgroupfs"] | .features.cdi = true' "$daemon_json" > "$tmp_file" && mv "$tmp_file" "$daemon_json"
+                            chmod 644 "$daemon_json"
+                            echo "Updated $daemon_json"
                             systemctl restart docker
                         fi
                         break;;
@@ -468,17 +576,21 @@ if [[ $DOCKER =~ [yYpP].* ]]; then
                 esac
             done
         }
+        python3 /etc/code-server-hub/util/user_cdi.py generate --refresh || echo "WARNING: failed to generate per-user CDI spec"
         ${ENGINE} pull $(python3 /etc/code-server-hub/util/get_docker_image_name.py)
     else
         echo "Nvidia driver not found, skip nvidia container support autoinstall"
-        if [[ $DOCKER_IMAGE == "standard" ]]; then
-            tmp=$(mktemp)
-            jq '."0" = "standard"' /etc/code-server-hub/Dockerfile/versions.json > "$tmp" && mv "$tmp" /etc/code-server-hub/Dockerfile/versions.json
-            chmod 755 /etc/code-server-hub/Dockerfile/versions.json
-            ${ENGINE} pull $(python3 /etc/code-server-hub/util/get_docker_image_name.py)
+        # the CPU image choice goes to config.json, never to the tracked
+        # Dockerfile/versions.json (a local edit there breaks git pull)
+        tmp_cfg=$(mktemp)
+        if [[ -n $DOCKER_IMAGE ]]; then
+            jq --arg i "$DOCKER_IMAGE" '.image.cpu = $i' /etc/code-server-hub/config.json > "$tmp_cfg"
         else
-            ${ENGINE} pull whojk/code-server-hub-docker:minimal
+            jq '.image.cpu //= "standard"' /etc/code-server-hub/config.json > "$tmp_cfg"
         fi
+        mv "$tmp_cfg" /etc/code-server-hub/config.json
+        chmod 644 /etc/code-server-hub/config.json
+        ${ENGINE} pull $(python3 /etc/code-server-hub/util/get_docker_image_name.py)
     fi
 
     cd /etc/code-server-hub

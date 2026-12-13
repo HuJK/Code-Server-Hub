@@ -48,14 +48,16 @@ sudo ./install.sh -hp=yes -hps=yes -pq=yes -st=yes -jph=yes -pip3=yes -c=yes -d=
 | c   | 安裝[cockpit](https://github.com/cockpit-project/cockpit)                  |9090|
 | d   | 安裝docker版code-server-hub。使用```-d=podman```可改用rootful podman當容器引擎，選擇的引擎會記錄在```/etc/code-server-hub/config.json```  |2087|
 | de  | 安裝容器引擎(docker，若```-d=podman```則安裝podman)，已安裝會跳過 ||
-| dn  | 安裝nvidia容器支援(docker裝nvidia-docker，podman改產生CDI spec)，已安裝會跳過 ||
+| dn  | 安裝nvidia容器支援(docker和podman都走CDI)，已安裝會跳過 ||
+| di  | 沒有GPU的主機要用的image，例如```-di=minimal```，存在```config.json```的```image.cpu```。預設：沿用已設定的值，全新安裝為```standard``` ||
 | dp  | 安裝portainer，已安裝會跳過     |9000|
 
 #### 容器引擎設定檔: config.json
-安裝腳本會產生```/etc/code-server-hub/config.json```記錄使用哪個容器引擎：
+安裝腳本會產生```/etc/code-server-hub/config.json```(本機設定，不在git追蹤內，重跑安裝也不會覆蓋)記錄使用哪個容器引擎與image：
 ```json
 {
   "engine": "podman",
+  "image": { "cpu": "standard", "gpu": null },
   "idmap": {
     "enable": true,
     "size": 1000000000,
@@ -65,19 +67,50 @@ sudo ./install.sh -hp=yes -hps=yes -pq=yes -st=yes -jph=yes -pip3=yes -c=yes -d=
 }
 ```
 * ```engine```: ```docker``` 或 ```podman```(rootful)。所有工具腳本(```util/engine.sh```、```util/create_docker.py```等)都會讀這個檔案決定要呼叫哪個引擎。檔案不存在時預設為```docker```。
+* ```image```: 使用者容器的image。容器無法使用GPU時用```cpu```，可以時用```gpu```。值含```/```或```:```視為完整image名稱(例如```myrepo/myimage:1.0```)，否則視為```whojk/code-server-hub-docker```的tag。沒設或```null```：由```Dockerfile/versions.json```決定，GPU主機挑符合CUDA版本的```basicML```，否則```minimal```。不要直接改```Dockerfile/versions.json```：它在git追蹤內，本地修改會讓```upgrade.sh```的```git pull```失敗(```upgrade.sh```會把這種修改搬進```config.json```)。
+* podman模式需要 **podman >= 5.0**：舊版對多段uidmap無法使用idmapped mount，會為每個使用者把整個image複製+chown一份(首次啟動極慢+磁碟重複佔用)。podman沒有像docker那樣的官方apt repo，所以當機器上沒有podman或版本太舊時，```install.sh```會安裝釘選版本的[podman-static](https://github.com/mgoltzsche/podman-static) release(自帶crun/conmon/netavark)到```/usr/local```，並建立```podman.socket``` systemd unit。版本釘在```install.sh```開頭的```PODMAN_STATIC_VERSION```變數。
 * ```idmap```: 只有podman模式使用。每個容器會帶上```--uidmap```/```--gidmap```，只有該使用者自己持有、且落在```passthrough_ranges```內的UID/GID會identity map進容器；其餘所有ID(包含容器內root)都會+```offset```映射到host上沒有任何真實帳號的高號段。因此就算在容器內提權到root，也無法存取```/data```等共用掛載上其他使用者的檔案。設```"enable": false```可停用。
 
-#### 每個使用者的GPU設定: gpuuser.json
-建立```/etc/code-server-hub/util/gpuuser.json```(參考```util/example.gpuuser.json```)可限制每個使用者能用哪些GPU。值為```"all"```或GPU編號/UUID的list(空list=不給GPU)：
-```json
-{
-  "*": [0, 1, 2, 3, 5, 6, 7],
-  "hujk": "all",
-  "cpuonlyuser": []
-}
-```
-```*```是沒列出的使用者的預設值。docker模式會轉成```--gpus```參數，podman模式會轉成CDI的```--device nvidia.com/gpu=N```。
+#### 安全性: docker模式 vs podman模式
+**多人使用請用podman模式(並開啟```idmap```)。docker模式只適合單人或完全信任的使用者。**
 
+* **docker模式：容器內的root就是host的root(uid 0)。** 它保有```CAP_DAC_OVERRIDE```/```CAP_FOWNER```，所以會無視所有bind mount(```/data```、家目錄)上的POSIX權限與ACL；又有```CAP_SETUID```可以切成任何uid，ACL授權給「alice」時，無法分辨是alice本人還是root假扮的alice。拿掉這些capability的話，容器內也無法安裝套件。它寫到共享儲存上的檔案，擁有者和權限都由它決定：例如在家目錄放一個setuid-root執行檔，任何人在host上執行就拿到**host root**。```userns-remap```也沒用：它是整個daemon共用一組對應，無法把每個使用者自己的uid原樣對應進去。
+* ACL解決不了這個問題。SELinux(MCS類別)可以關住容器root，但在Ubuntu上不實際，權限單位是類別而不是uid，所有檔案都要重新標記。AppArmor可以限制容器root能碰的路徑，但在允許的路徑內root仍然什麼都能做。
+* 如果還是要用docker模式：在**host**上把```/home```和其他共享目錄掛成```nosuid,nodev```(```install.sh```對```/data/local```已經這樣做)，這才是擋住上述host提權的關鍵。CDI掛載在容器內也會加上```nosuid,nodev```，但那只會讓容器*內*的setuid檔和裝置節點失效，擋不住容器root建立它們拿去host上用。非CDI的備援路徑(```--mount```)無法設定這兩個選項。
+* **podman模式：** 每個容器有自己的user namespace，只有該使用者自己的uid/gid會identity map進去(見上面的```idmap```)。容器root在host上是沒有任何帳號的無權限uid，所以host核心對共享儲存照常執行POSIX權限和ACL，連容器root也繞不過；它建立的setuid檔也只會setuid成那個無權限uid。容器內的root仍然可以在自己的image裡隨意安裝。
+
+#### 每個使用者的GPU與掛載: conf_gpu.py / conf_storage.py
+每個使用者的容器能用哪些GPU、掛哪些host目錄屬於各站自己的政策，所以放在git追蹤之外，是兩個可選的Python檔，以root執行：
+
+| 檔案(從哪複製) | 函式 | 回傳 |
+|---|---|---|
+| ```/etc/code-server-hub/conf_gpu.py```(```example.conf_gpu.py```) | ```get_gpus(user)``` | ```"all"```或GPU編號/UUID的list(```[]```=不給GPU) |
+| ```/etc/code-server-hub/conf_storage.py```(```example.conf_storage.py```) | ```get_mounts(user)``` | ```{"rw": [...], "ro": [...], "rro": [...]}```，每項為```"/path"```或```("/host", "/容器內路徑")``` |
+
+```user```有```.name .uid .gid .gids .groups .home```。因為是一般Python，可以依群組判斷、呼叫外部排程API等(見範例檔)。
+```python
+def get_gpus(user):
+    if user.name == "hujk":
+        return "all"
+    if "cpuonly" in user.groups:
+        return []
+    return [0, 1, 2, 3, 5, 6, 7]
+```
+* ```rw```：可讀寫。```ro```：唯讀，但底下的子掛載維持各自權限(```/data```唯讀、```/data/local```可寫)。```rro```：整棵樹唯讀。host上不存在的路徑會跳過並警告。```/etc/localtime```、sock資料夾、envs檔一定會掛載。
+* 檔案不存在=預設值：全部GPU；```rw``` ```/data/local```+家目錄、```ro``` ```/data```。舊的```util/gpuuser.json```/```util/storageuser.json```仍會被預設值讀取。
+* 檔案(以及```/etc/code-server-hub```)必須是root擁有且group/other不可寫，否則拒絕載入。函式丟出例外時容器不會啟動。
+
+**不重建image、不重啟daemon就能生效。** 每個容器建立時只帶一個固定的per-user [CDI](https://github.com/cncf-tags/container-device-interface)裝置名稱```--device code-server-hub.local/user=<使用者名稱>```。```util/user_cdi.py```會產生```/etc/cdi/code-server-hub.json```把這個名稱展開成該使用者的GPU和bind mount，docker和podman都在**每次容器啟動時**才解析CDI名稱。使用者每次透過hub啟動容器時都會重新eval政策；要讓執行中的容器套用變更：
+```bash
+sudo python3 /etc/code-server-hub/util/user_cdi.py apply   # 重新eval所有人，只重啟有變動且正在執行的容器
+sudo python3 /etc/code-server-hub/util/user_cdi.py show    # 查看每個使用者目前的GPU與掛載
+```
+其他使用者完全不受影響。```apply --no-restart```只更新spec，等容器下次啟動才生效。升級驅動或增減GPU後加上```--refresh```(```initgpu.service```開機時也會自動做)。```apply```時某個使用者的政策丟例外，該使用者維持上一次的分配。
+* 需要podman >= 5，或docker >= 25且開啟CDI(新版預設開啟；```install.sh```會在```daemon.json```設定```"features": {"cdi": true}```)。不符合時GPU與掛載在建立容器時就固定。
+* ```docker inspect```看不到CDI加的掛載，請用```user_cdi.py show```。
+* 自己放進```/etc/cdi```、```/var/run/cdi```的檔案要小心：dockerd每次變動都會重新讀取這些目錄，而CDI解析器有些bug會讓**整個daemon直接panic**，而不是拒絕該spec(docker 29.x遇到單一字元的vendor或class名稱，例如```example.com/m```，就會panic)。放進去之前先驗證，用原子寫入(先寫檔名不是```.json```/```.yaml```結尾的暫存檔再```mv```)，```user_cdi.py```就是這樣做；並在```daemon.json```開```"live-restore": true```，讓dockerd掛掉時容器繼續執行。
+* 此功能之前建立的容器會維持原本固定的GPU與掛載(```user_cdi.py show```會標示```legacy```)，需要用```util/delete_docker.py```重建一次。
+* 執行中的容器無法熱插拔GPU或掛載，必須重啟容器。
 
 ### 如果想要安裝在自己VPS用，我推薦的安裝參數
 #### 最小安裝
@@ -221,21 +254,9 @@ ln -s ../sites-available/code              /etc/nginx/sites-enabled/code
  
 自己build請參考[https://github.com/HuJK/Code-Server-Hub/tree/master/Dockerfile](https://github.com/HuJK/Code-Server-Hub/tree/master/Dockerfile)
 
-然後修改```/etc/code-server-hub/util/create_docker.py```，找到第7行&第8行，根據你電腦的硬體(CPU或GPU)，把裡面的image名稱換成自己選的image名稱
-```python
-image_name_cpu = "whojk/code-server-hub-docker:minimal"
-image_name_gpu = "whojk/code-server-hub-docker:basicML"
-```
-
-
-第51行會檢查系統的nvidia-docker是否能運作，能運作就執行```image_name_gpu```，否則```image_name_cpu```
-```python3
-has_gpu = []
-image_name = image_name_cpu
-outs, errs = subprocess.Popen(["docker run --rm --gpus all nvidia/cuda:10.2-base nvidia-smi"], shell=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE).communicate()
-if len(outs) > 0:
-    has_gpu = ["--gpus", getGPUParam(username)]
-    image_name = image_name_gpu
+然後在```/etc/code-server-hub/config.json```設定，見[容器引擎設定檔](#容器引擎設定檔-configjson)的```image```：
+```json
+"image": { "cpu": "whojk/code-server-hub-docker:minimal", "gpu": "myrepo/my-ml-image:1.0" }
 ```
 
 把設定檔軟連結去nginx
