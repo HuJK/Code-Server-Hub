@@ -2,11 +2,14 @@ import os
 VENV_PATH = '/etc/code-server-hub/util/jupyterhub_workdir/venv'
 c.JupyterHub.port = 18517
 # Use the node/configurable-http-proxy installed in the venv by nodeenv,
-# so the hub never falls back to a system-wide nodejs
-c.ConfigurableHTTPProxy.command = [
+# so the hub never falls back to a system-wide nodejs. Older installs have
+# no venv (system-wide configurable-http-proxy): keep the default for them
+_venv_proxy = [
     VENV_PATH + '/bin/node',
     VENV_PATH + '/lib/node_modules/configurable-http-proxy/bin/configurable-http-proxy',
 ]
+if all(os.path.exists(p) for p in _venv_proxy):
+    c.ConfigurableHTTPProxy.command = _venv_proxy
 c.JupyterHub.ssl_key = '/etc/code-server-hub/cert/ssl.key'
 c.JupyterHub.ssl_cert = '/etc/code-server-hub/cert/ssl.pem'
 c.Spawner.default_url = '/lab'
