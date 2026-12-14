@@ -147,7 +147,7 @@ run_command(stopc)
 stopc2 = ['sudo', '/etc/code-server-hub/util/close_docker.sh' , username]
 run_command(stopc2)
 
-runc = engine_cmd + ["run" ,"-it" ,"-d" , "--cap-add=SYS_PTRACE", "--security-opt", "seccomp=unconfined","--shm-size=" + shm_size , "--name" , "docker-"+username , "--hostname" , "docker-"+username ] + idmap_param + policy_param + [ "-v" , sock_fold+":"+sock_fold] + mount_args(fixed_mounts) +[image_name]
+runc = engine_cmd + ["run" ,"-it" ,"-d" , "--cap-add=SYS_PTRACE"] + engine_util.seccomp_args() + ["--shm-size=" + shm_size , "--name" , "docker-"+username , "--hostname" , "docker-"+username ] + idmap_param + policy_param + [ "-v" , sock_fold+":"+sock_fold] + mount_args(fixed_mounts) +[image_name]
 run_command(runc)
 
 startc = engine_cmd + ["start" ,"docker-"+username]

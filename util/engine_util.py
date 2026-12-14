@@ -33,6 +33,21 @@ def engine_cmd():
         return ["sudo", "-n", "podman"]
     return [engine]
 
+# seccomp profile for user containers (both engines): moby's default profile
+# plus personality(ADDR_NO_RANDOMIZE) so debuggers can disable ASLR; ptrace is
+# allowed through --cap-add=SYS_PTRACE. config.json "seccomp": "default",
+# "unconfined", or an absolute path to another profile
+SECCOMP_DEFAULT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "seccomp.json")
+
+def seccomp_args():
+    value = get_config().get("seccomp", "default") or "default"
+    if value == "unconfined":
+        return ["--security-opt", "seccomp=unconfined"]
+    path = SECCOMP_DEFAULT if value == "default" else value
+    if not os.path.isabs(path) or "," in path or not os.path.isfile(path):
+        raise ValueError("config.json: seccomp must be default, unconfined or an existing absolute path: " + repr(value))
+    return ["--security-opt", "seccomp=" + path]
+
 SOCK_ROOT = "/etc/code-server-hub/sock/"
 ENVS_ROOT = "/etc/code-server-hub/envs/"
 
