@@ -107,6 +107,7 @@ sudo python3 /etc/code-server-hub/util/user_cdi.py apply --user alice   # 只處
 sudo python3 /etc/code-server-hub/util/user_cdi.py show    # 查看每個使用者目前的GPU與掛載
 ```
 預設在GPU或掛載被拿走時重啟容器；只有增加時等容器下次啟動才生效(見下方```restart_policy```)。其他使用者完全不受影響。```apply --no-restart```只更新spec，等容器下次啟動才生效。升級驅動或增減GPU後加上```--refresh```(```initgpu.service```開機時也會自動做)。```apply```時某個使用者的政策丟例外，該使用者維持上一次的分配。
+* podman模式：NVIDIA的CDI hook(```nvidia-cdi-hook```)在容器的user namespace裡讀不到OCI bundle而無法執行，所以```user_cdi.py```會改由```util/cdi_userns_hook.py```用```nsenter```進入容器的user + mount namespace執行，權限仍只有容器內的root。
 * 需要podman >= 5，或docker >= 25且開啟CDI(新版預設開啟；```install.sh```會在```daemon.json```設定```"features": {"cdi": true}```)。不符合時GPU與掛載在建立容器時就固定。
 * ```docker inspect```看不到CDI加的掛載，請用```user_cdi.py show```。
 * 自己放進```/etc/cdi```、```/var/run/cdi```的檔案要小心：dockerd每次變動都會重新讀取這些目錄，而CDI解析器有些bug會讓**整個daemon直接panic**，而不是拒絕該spec(docker 29.x遇到單一字元的vendor或class名稱，例如```example.com/m```，就會panic)。放進去之前先驗證，用原子寫入(先寫檔名不是```.json```/```.yaml```結尾的暫存檔再```mv```)，```user_cdi.py```就是這樣做；並在```daemon.json```開```"live-restore": true```，讓dockerd掛掉時容器繼續執行。

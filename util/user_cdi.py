@@ -167,6 +167,33 @@ def gpu_selection(user, gpus, nv):
     return names, merge_edits([nv.get("containerEdits", {})] + selected)
 
 
+USERNS_HOOK = "/etc/code-server-hub/util/cdi_userns_hook.py"
+
+
+def userns_hooks_needed():
+    """rootful podman with --uidmap: createContainer hooks run as the
+    container's unprivileged root and can't read the OCI bundle"""
+    if engine_util.get_engine() != "podman":
+        return False
+    import podman_idmap
+    return podman_idmap.enabled()
+
+
+def wrap_hooks_for_userns(edits):
+    """Run createContainer hooks (nvidia-cdi-hook) through util/cdi_userns_hook.py
+    as createRuntime hooks, see that file."""
+    hooks = edits.get("hooks")
+    if not hooks:
+        return edits
+    wrapped = []
+    for h in hooks:
+        if h.get("hookName") == "createContainer":
+            h = dict(h, hookName="createRuntime", path=USERNS_HOOK,
+                     args=["cdi_userns_hook", h["path"]] + list(h.get("args", [])[1:]))
+        wrapped.append(h)
+    return dict(edits, hooks=wrapped)
+
+
 def build_device(user, nv):
     """Evaluate the user's policy -> (CDI edits, allocation). Raises on policy errors."""
     gpu_names, edits = gpu_selection(user, user_policy.get_gpus(user), nv)
@@ -174,7 +201,10 @@ def build_device(user, nv):
     mount_edits = [{"hostPath": src, "containerPath": dst, "options": MOUNT_OPTIONS[mode]}
                    for src, dst, mode in mounts]
     alloc = {"gpus": gpu_names, "mounts": [list(m) for m in mounts]}
-    return merge_edits([edits, {"mounts": mount_edits}, {"env": [VOID_ENV]}]), alloc
+    edits = merge_edits([edits, {"mounts": mount_edits}, {"env": [VOID_ENV]}])
+    if userns_hooks_needed():
+        edits = wrap_hooks_for_userns(edits)
+    return edits, alloc
 
 
 def _read_json(path, default):
