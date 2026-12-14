@@ -15,9 +15,10 @@ DOCKER_PORTAINER="ASK"
 # image for CPU-only hosts, stored in config.json ("image.cpu"). Empty: keep
 # the configured one, "standard" on a fresh install
 DOCKER_IMAGE=""
-# podman release used when no new-enough podman is installed. podman >= 5.0
-# is required: older containers/storage cannot use idmapped mounts for our
-# multi-extent uidmap and chown-copies the whole image once per user.
+# podman >= 5.0 is required: older containers/storage cannot use idmapped
+# mounts for our multi-extent uidmap and chown-copies the whole image once per
+# user. When no new-enough podman is installed, the distro package is used if
+# apt offers >= 5 (Ubuntu 25.04+), otherwise this podman-static release.
 PODMAN_STATIC_VERSION="v5.8.4"
 PODMAN_MIN_MAJOR=5
 
@@ -345,10 +346,35 @@ if [[ $DOCKER =~ [yYpP].* ]]; then
     export FSTAB_SECURE='/data/local /data/local                                                none nosuid,nodev,bind 0 0'
     grep -qxF "${FSTAB_SECURE}" /etc/fstab || echo "${FSTAB_SECURE}" >> /etc/fstab
 
+    podman_apt_candidate() {
+        # candidate version of the distro podman package, empty if none
+        # (|| true: grep exits 1 on "(none)", which would abort under set -e)
+        apt-cache policy podman 2>/dev/null | awk '/Candidate:/ {print $2}' | grep -v '(none)' || true
+    }
+
+    install_podman() {
+        local cand
+        cand=$(podman_apt_candidate)
+        # compare the upstream version: an epoch ("1:4.9") would sort above 5.0
+        if [[ -n $cand ]] && dpkg --compare-versions "${cand#*:}" ge "${PODMAN_MIN_MAJOR}.0"; then
+            echo "Installing podman ${cand} from apt"
+            apt-get install -y podman crun
+            hash -r
+            podman --version
+        else
+            echo "apt offers podman ${cand:-(none)}, need >= ${PODMAN_MIN_MAJOR}: installing podman-static ${PODMAN_STATIC_VERSION}"
+            install_podman_static
+        fi
+        if grep -qsE "^[[:space:]]*mount_program" /etc/containers/storage.conf 2>/dev/null; then
+            echo "WARNING: /etc/containers/storage.conf sets mount_program (fuse-overlayfs):"
+            echo "         this disables idmapped mounts and podman will copy the whole image once per user."
+        fi
+    }
+
     install_podman_static() {
-        # podman has no official apt repo like docker's (the OBS kubic Ubuntu
-        # repo is discontinued), so install the pinned static release which
-        # bundles a matching crun/conmon/netavark/pasta
+        # podman has no official upstream apt repo like docker's (the OBS
+        # kubic Ubuntu repo is discontinued), so install the pinned static
+        # release which bundles a matching crun/conmon/netavark/pasta
         local tarname="podman-linux-${cpu_arch}"
         wget -O "/tmp/${tarname}.tar.gz" "https://github.com/mgoltzsche/podman-static/releases/download/${PODMAN_STATIC_VERSION}/${tarname}.tar.gz"
         local tmpd
@@ -369,10 +395,6 @@ if [[ $DOCKER =~ [yYpP].* ]]; then
             cp "$tmpd/${tarname}/etc/containers/containers.conf" /etc/containers/containers.conf
         fi
         rm -rf "$tmpd" "/tmp/${tarname}.tar.gz"
-        if grep -qsE "^[[:space:]]*mount_program" /etc/containers/storage.conf 2>/dev/null; then
-            echo "WARNING: /etc/containers/storage.conf sets mount_program (fuse-overlayfs):"
-            echo "         this disables idmapped mounts and podman will copy the whole image once per user."
-        fi
         hash -r
         podman --version
     }
@@ -408,7 +430,7 @@ if [[ $DOCKER =~ [yYpP].* ]]; then
             case $DOCKER_INSTALL in
                 [Yy]* )
                     if [[ $ENGINE == "podman" ]]; then
-                        install_podman_static
+                        install_podman
                     else
                         apt-get install -y apt-transport-https ca-certificates curl gnupg-agent software-properties-common
                         curl https://get.docker.com | bash
@@ -430,8 +452,9 @@ if [[ $DOCKER =~ [yYpP].* ]]; then
             echo 'unqualified-search-registries = ["docker.io"]' > /etc/containers/registries.conf.d/10-docker-hub.conf
         fi
         # prefer the crun bundled with the static install (a distro crun may be
-        # too old for the OCI spec podman 5 emits), and log to files because
-        # the static conmon is built without journald support
+        # too old for the OCI spec podman 5 emits) and fall back to the distro
+        # one for the apt install; log to files because the static conmon is
+        # built without journald support
         mkdir -p /etc/containers/containers.conf.d
         cat > /etc/containers/containers.conf.d/50-code-server-hub.conf <<EOF
 [containers]

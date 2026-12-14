@@ -68,7 +68,7 @@ sudo ./install.sh -hp=yes -hps=yes -pq=yes -st=yes -jph=yes -pip3=yes -c=yes -d=
 ```
 * ```engine```: ```docker``` 或 ```podman```(rootful)。所有工具腳本(```util/engine.sh```、```util/create_docker.py```等)都會讀這個檔案決定要呼叫哪個引擎。檔案不存在時預設為```docker```。
 * ```image```: 使用者容器的image。容器無法使用GPU時用```cpu```，可以時用```gpu```。值含```/```或```:```視為完整image名稱(例如```myrepo/myimage:1.0```)，否則視為```whojk/code-server-hub-docker```的tag。沒設或```null```：由```Dockerfile/versions.json```決定，GPU主機挑符合CUDA版本的```basicML```，否則```minimal```。不要直接改```Dockerfile/versions.json```：它在git追蹤內，本地修改會讓```upgrade.sh```的```git pull```失敗(```upgrade.sh```會把這種修改搬進```config.json```)。
-* podman模式需要 **podman >= 5.0**：舊版對多段uidmap無法使用idmapped mount，會為每個使用者把整個image複製+chown一份(首次啟動極慢+磁碟重複佔用)。podman沒有像docker那樣的官方apt repo，所以當機器上沒有podman或版本太舊時，```install.sh```會安裝釘選版本的[podman-static](https://github.com/mgoltzsche/podman-static) release(自帶crun/conmon/netavark)到```/usr/local```，並建立```podman.socket``` systemd unit。版本釘在```install.sh```開頭的```PODMAN_STATIC_VERSION```變數。
+* podman模式需要 **podman >= 5.0**：舊版對多段uidmap無法使用idmapped mount，會為每個使用者把整個image複製+chown一份(首次啟動極慢+磁碟重複佔用)。當機器上沒有podman或版本太舊時，若apt提供的podman >= 5(Ubuntu 25.04以後)，```install.sh```會直接用apt安裝；否則(例如Ubuntu 24.04只有4.9)會安裝釘選版本的[podman-static](https://github.com/mgoltzsche/podman-static) release(自帶crun/conmon/netavark)到```/usr/local```，並建立```podman.socket``` systemd unit。版本釘在```install.sh```開頭的```PODMAN_STATIC_VERSION```變數，apt和```upgrade.sh```都不會更新它。
 * ```idmap```: 只有podman模式使用。每個容器會帶上```--uidmap```/```--gidmap```，只有該使用者自己持有、且落在```passthrough_ranges```內的UID/GID會identity map進容器；其餘所有ID(包含容器內root)都會+```offset```映射到host上沒有任何真實帳號的高號段。因此就算在容器內提權到root，也無法存取```/data```等共用掛載上其他使用者的檔案。設```"enable": false```可停用。
 
 #### 安全性: docker模式 vs podman模式
