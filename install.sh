@@ -380,8 +380,11 @@ if [[ $DOCKER =~ [yYpP].* ]]; then
         local tmpd
         tmpd=$(mktemp -d)
         tar -xzf "/tmp/${tarname}.tar.gz" -C "$tmpd"
-        # remove the distro podman so PATH and systemd units point to one version
-        apt-get remove -y podman 2>/dev/null || true
+        # remove the distro podman so PATH and systemd units point to one version.
+        # purge, not remove: on remove the package's postrm masks podman.socket
+        # and podman.service, which then also blocks the static install's units
+        apt-get purge -y podman 2>/dev/null || true
+        systemctl unmask podman.socket podman.service 2>/dev/null || true
         cp -r "$tmpd/${tarname}/usr" /
         # take only missing config files from the bundle's etc. NEVER copy its
         # storage.conf: it forces mount_program=fuse-overlayfs (rootless
