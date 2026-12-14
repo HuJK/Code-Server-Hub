@@ -3,6 +3,7 @@
 # gets. This is site specific, so the behaviour lives OUTSIDE git tracking:
 #
 #   /etc/code-server-hub/conf_gpu.py      def get_gpus(user)   -> "all" | [0, 1, "GPU-<uuid>", ...]
+#                                         optional: watch_gpus(hub), restart_policy(change), notify_user(name, text)
 #   /etc/code-server-hub/conf_storage.py  def get_mounts(user) -> {"rw": [...], "ro": [...], "rro": [...]}
 #
 # see example.conf_gpu.py / example.conf_storage.py. A missing file means
@@ -15,6 +16,7 @@ import grp
 import pwd
 import json
 import stat
+import socket
 from types import SimpleNamespace
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -25,6 +27,8 @@ CONF_GPU = os.path.join(CONF_DIR, "conf_gpu.py")
 CONF_STORAGE = os.path.join(CONF_DIR, "conf_storage.py")
 LEGACY_GPUUSER = os.path.join(CONF_DIR, "util", "gpuuser.json")
 LEGACY_STORAGEUSER = os.path.join(CONF_DIR, "util", "storageuser.json")
+# GPU allocations pushed by conf_gpu.watch_gpus(), kept by util/policy_watch.py
+MIRROR_PATH = "/var/lib/code-server-hub/gpu-mirror.json"
 
 MOUNT_MODES = ("rw", "ro", "rro")
 # destinations owned by create_docker.py itself (localtime, envs file, sock)
@@ -39,8 +43,28 @@ def warn(msg):
     print("WARNING: " + msg, file=sys.stderr, flush=True)
 
 
+_mirror_cache = {}
+
+
+def read_mirror():
+    """{"version": ..., "users": {name: gpus}} pushed by watch_gpus()."""
+    try:
+        key = os.stat(MIRROR_PATH).st_mtime_ns
+    except OSError:
+        return {"version": None, "users": {}}
+    if _mirror_cache.get("key") != key:
+        try:
+            with open(MIRROR_PATH) as f:
+                data = json.load(f)
+        except (OSError, ValueError):
+            data = {}
+        _mirror_cache.update(key=key, data={"version": data.get("version"), "users": data.get("users") or {}})
+    return _mirror_cache["data"]
+
+
 def get_user(username):
-    """user object handed to conf_*.py. Raises KeyError for unknown users."""
+    """user object handed to conf_*.py. Raises KeyError for unknown users.
+    .mirror_gpus: last allocation pushed by watch_gpus(), None if never."""
     pw = pwd.getpwnam(username)
     gids = os.getgrouplist(username, pw.pw_gid)
     groups = []
@@ -50,7 +74,9 @@ def get_user(username):
         except KeyError:
             groups.append(str(g))
     return SimpleNamespace(name=username, uid=pw.pw_uid, gid=pw.pw_gid,
-                           gids=gids, groups=groups, home=pw.pw_dir)
+                           gids=gids, groups=groups, home=pw.pw_dir,
+                           hostname=socket.gethostname(),
+                           mirror_gpus=read_mirror()["users"].get(username))
 
 
 # ------------------------------------------------------------ conf loading
@@ -64,8 +90,8 @@ def _check_root_only(path):
 _loaded = {}
 
 
-def _load_conf(path, func_name):
-    """Return func_name from the conf file, or None if the file is absent.
+def _conf_ns(path):
+    """Namespace of the conf file, or None if the file is absent.
     The file runs as root (create_docker.py is a sudo entrypoint for
     www-data), so refuse it unless only root can have written it. It is
     exec'd from source: no import, so no __pycache__ that could be swapped."""
@@ -80,11 +106,26 @@ def _load_conf(path, func_name):
             src = f.read()
         ns = {"__name__": os.path.splitext(os.path.basename(path))[0], "__file__": real}
         exec(compile(src, real, "exec"), ns)
-        fn = ns.get(func_name)
-        if not callable(fn):
-            raise PolicyError("{} must define {}(user)".format(path, func_name))
-        _loaded[key] = fn
+        for old in [k for k in _loaded if k[0] == real]:
+            del _loaded[old]  # an older version of this same file
+        _loaded[key] = ns
     return _loaded[key]
+
+
+def conf_func(path, name, required=False):
+    ns = _conf_ns(path)
+    if ns is None:
+        return None
+    fn = ns.get(name)
+    if fn is None and not required:
+        return None
+    if not callable(fn):
+        raise PolicyError("{} must define {}()".format(path, name))
+    return fn
+
+
+def _load_conf(path, func_name):
+    return conf_func(path, func_name, required=True)
 
 
 # ------------------------------------------------------------ defaults
@@ -136,20 +177,57 @@ def default_mounts(user):
     return mounts
 
 
+def default_restart_policy(change):
+    """Restart right away when something was taken away (GPUs or mounts),
+    defer pure additions to the next container start."""
+    if change.removed or change.mounts_removed:
+        return 0
+    return None
+
+
+def default_notify_user(name, text):
+    print("[notify {}] {}".format(name, text), flush=True)
+
+
 # ------------------------------------------------------------ public API
 
-def get_gpus(user):
+def restart_policy(change):
+    """None: don't restart (change applies at the next start), or seconds of
+    grace before restarting (0 = now)."""
+    fn = conf_func(CONF_GPU, "restart_policy") or default_restart_policy
+    value = fn(change)
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or value < 0:
+        raise PolicyError("restart_policy({}) must return None or seconds >= 0, got {!r}".format(change.user, value))
+    return float(value)
+
+
+def notify_user(name, text):
+    fn = conf_func(CONF_GPU, "notify_user") or default_notify_user
+    try:
+        fn(name, text)
+    except Exception as e:
+        warn("notify_user({}) failed: {!r}".format(name, e))
+
+
+def normalize_gpus(value, who):
     """"all" or a list of GPU index / UUID strings."""
-    fn = _load_conf(CONF_GPU, "get_gpus") or default_gpus
-    value = engine_util.normalize_gpu_value(fn(user))
+    value = engine_util.normalize_gpu_value(value)
     if value == "all":
         return value
     out = []
     for g in value:
-        if isinstance(g, bool) or not isinstance(g, (int, str)) or "," in str(g):
-            raise PolicyError("get_gpus({}): invalid GPU {!r}".format(user.name, g))
+        if isinstance(g, bool) or not isinstance(g, (int, str)) or "," in str(g) or str(g) == "":
+            raise PolicyError("{}: invalid GPU {!r}".format(who, g))
         out.append(str(g))
     return out
+
+
+def get_gpus(user):
+    """"all" or a list of GPU index / UUID strings."""
+    fn = _load_conf(CONF_GPU, "get_gpus") or default_gpus
+    return normalize_gpus(fn(user), "get_gpus({})".format(user.name))
 
 
 def _clean_path(p, user, what):

@@ -10,10 +10,12 @@
 # only needs the spec regenerated and that user's container restarted.
 # No image commit, no daemon restart.
 #
-# create_docker.py re-evaluates the policy of the user on every start. For
-# other changes (or containers started outside create_docker.py), as root:
-#   user_cdi.py apply [--refresh] [--no-restart]
-#       re-evaluate every user, restart the running containers that changed
+# create_docker.py re-evaluates the policy of the user on every start, and
+# util/policy_watch.py (service cshub-policy-watch) applies pushed changes and
+# reconciles periodically. By hand, as root:
+#   user_cdi.py apply [--user NAME ...] [--refresh] [--no-restart]
+#       re-evaluate users, restart running containers as restart_policy() says
+#       (default: when GPUs or mounts were taken away)
 #   user_cdi.py generate [--refresh]
 #       re-evaluate every user, containers pick it up at their next start
 #   user_cdi.py show
@@ -25,8 +27,10 @@ import sys
 import json
 import fcntl
 import shutil
+import datetime
 import tempfile
 import subprocess
+from types import SimpleNamespace
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import engine_util
@@ -39,6 +43,9 @@ SPEC_PATH = "/etc/cdi/code-server-hub.json"
 # spec dirs so it never registers a second nvidia.com/gpu kind
 STATE_DIR = "/var/lib/code-server-hub"
 NVIDIA_SRC = os.path.join(STATE_DIR, "nvidia-cdi.json")
+# evaluated allocation per user {"gpus": [...], "mounts": [[src, dst, mode]]},
+# what the spec currently gives; used to tell what changed
+STATE_PATH = os.path.join(STATE_DIR, "state.json")
 LOCK_PATH = "/run/code-server-hub-cdi.lock"
 USERNAME_RE = re.compile(r"[a-zA-Z][0-9a-zA-Z]*")
 # neutralizes legacy NVIDIA OCI hooks / nvidia runtime that would otherwise
@@ -128,107 +135,159 @@ def merge_edits(edits_list):
     return merged
 
 
-def gpu_edits(user, gpus, nv):
+def sort_gpus(names):
+    return sorted(names, key=lambda n: (0, int(n), "") if n.isdigit() else (1, 0, n))
+
+
+def gpu_selection(user, gpus, nv):
+    """(GPU names actually granted, CDI edits)."""
     if gpus != "all" and len(gpus) == 0:
-        return {}
+        return [], {}
     if nv is None:
         if shutil.which("nvidia-smi") is not None:
             log("WARNING: {}: no NVIDIA CDI source (nvidia-ctk), no GPU given".format(user.name))
-        return {}
+        return [], {}
     nv_devices = {d["name"]: d.get("containerEdits", {}) for d in nv.get("devices", [])}
-    selected = []
-    for name in (["all"] if gpus == "all" else gpus):
-        if name in nv_devices:
-            selected.append(nv_devices[name])
-        else:
-            log("WARNING: {}: GPU {!r} not found on this host, skipped".format(user.name, name))
+    if gpus == "all":
+        names = sort_gpus(n for n in nv_devices if n.isdigit())
+        selected = [nv_devices["all"]] if "all" in nv_devices else [nv_devices[n] for n in names]
+    else:
+        names, selected = [], []
+        for name in gpus:
+            if name in nv_devices:
+                names.append(name)
+                selected.append(nv_devices[name])
+            else:
+                log("WARNING: {}: GPU {!r} not found on this host, skipped".format(user.name, name))
     if not selected:
         # no GPU: no device nodes and no driver mounts either
-        return {}
+        return [], {}
     # common edits go inside each device on purpose: top-level edits of the
     # spec would also be applied to no-GPU users
-    return merge_edits([nv.get("containerEdits", {})] + selected)
+    return names, merge_edits([nv.get("containerEdits", {})] + selected)
 
 
 def build_device(user, nv):
-    """Evaluate the user's policy. Raises on policy errors."""
-    gpus = user_policy.get_gpus(user)
-    mounts = [{"hostPath": src, "containerPath": dst, "options": MOUNT_OPTIONS[mode]}
-              for src, dst, mode in user_policy.get_mounts(user)]
-    return merge_edits([gpu_edits(user, gpus, nv), {"mounts": mounts}, {"env": [VOID_ENV]}])
+    """Evaluate the user's policy -> (CDI edits, allocation). Raises on policy errors."""
+    gpu_names, edits = gpu_selection(user, user_policy.get_gpus(user), nv)
+    mounts = user_policy.get_mounts(user)
+    mount_edits = [{"hostPath": src, "containerPath": dst, "options": MOUNT_OPTIONS[mode]}
+                   for src, dst, mode in mounts]
+    alloc = {"gpus": gpu_names, "mounts": [list(m) for m in mounts]}
+    return merge_edits([edits, {"mounts": mount_edits}, {"env": [VOID_ENV]}]), alloc
+
+
+def _read_json(path, default):
+    try:
+        with open(path) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return default
 
 
 def read_spec_devices():
-    try:
-        with open(SPEC_PATH) as f:
-            spec = json.load(f)
-    except (OSError, ValueError):
-        return {}
+    spec = _read_json(SPEC_PATH, {})
     return {d["name"]: d.get("containerEdits", {}) for d in spec.get("devices", [])}
 
 
-def write_spec(devices, nv):
-    spec = {
-        # mounts / deviceNodes / env / hooks are all CDI 0.3.0 features, take
-        # the nvidia-ctk version when higher so its edits stay valid
-        "cdiVersion": max((nv or {}).get("cdiVersion", "0.5.0"), "0.5.0",
-                          key=lambda v: tuple(int(x) for x in v.split("."))),
-        "kind": CDI_KIND,
-        "devices": [{"name": u, "containerEdits": devices[u]} for u in sorted(devices)],
-    }
-    if not devices:
-        # nobody yet: no file rather than a spec without devices
-        if os.path.exists(SPEC_PATH):
-            os.unlink(SPEC_PATH)
-        return
-    os.makedirs(os.path.dirname(SPEC_PATH), exist_ok=True)
+def read_state():
+    return _read_json(STATE_PATH, {})
+
+
+def write_json_atomic(path, data, mode):
     # the tmp name must not end in .json/.yaml, or engines may load it half written
-    fd, tmp = tempfile.mkstemp(prefix=".code-server-hub.", suffix=".tmp", dir=os.path.dirname(SPEC_PATH))
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=".code-server-hub.", suffix=".tmp", dir=os.path.dirname(path))
     try:
         with os.fdopen(fd, "w") as f:
-            json.dump(spec, f, indent=2)
+            json.dump(data, f, indent=2)
             f.write("\n")
-        os.chmod(tmp, 0o644)
-        os.replace(tmp, SPEC_PATH)
+        os.chmod(tmp, mode)
+        os.replace(tmp, path)
     except BaseException:
         if os.path.exists(tmp):
             os.unlink(tmp)
         raise
 
 
-def generate(only=None, refresh=False):
-    """Re-evaluate the policy of `only` (a list of usernames; None = every
-    user already in the spec) and rewrite the spec.
+def write_spec(devices, nv):
+    if not devices:
+        # nobody yet: no file rather than a spec without devices
+        if os.path.exists(SPEC_PATH):
+            os.unlink(SPEC_PATH)
+        return
+    write_json_atomic(SPEC_PATH, {
+        # mounts / deviceNodes / env / hooks are all CDI 0.3.0 features, take
+        # the nvidia-ctk version when higher so its edits stay valid
+        "cdiVersion": max((nv or {}).get("cdiVersion", "0.5.0"), "0.5.0",
+                          key=lambda v: tuple(int(x) for x in v.split("."))),
+        "kind": CDI_KIND,
+        "devices": [{"name": u, "containerEdits": devices[u]} for u in sorted(devices)],
+    }, 0o644)
 
-    A policy error of a user listed in `only` is raised (create_docker.py
-    must not start a container with a policy it could not evaluate). When
-    re-evaluating everyone, a failing user keeps the previous entry.
-    Returns (old_devices, new_devices)."""
-    with open(LOCK_PATH, "w") as lockf:
-        fcntl.flock(lockf, fcntl.LOCK_EX)
-        nv = load_nvidia_src(refresh)
-        old = read_spec_devices()
-        targets = set(old) if only is None else set(only)
-        new = {u: e for u, e in old.items() if u not in targets}
-        for name in sorted(targets):
-            if not USERNAME_RE.fullmatch(name):
-                log("WARNING: invalid username {!r} skipped".format(name))
-                continue
-            try:
-                user = user_policy.get_user(name)
-            except KeyError:
-                log("WARNING: user {} no longer exists, removed from the spec".format(name))
-                continue
-            try:
-                new[name] = build_device(user, nv)
-            except Exception as e:
-                if only is not None:
-                    raise
-                log("ERROR: {}: policy evaluation failed, keeping previous allocation: {!r}".format(name, e))
-                if name in old:
-                    new[name] = old[name]
-        write_spec(new, nv)
-        return old, new
+
+class _Lock:
+    def __enter__(self):
+        self.f = open(LOCK_PATH, "w")
+        fcntl.flock(self.f, fcntl.LOCK_EX)
+        return self
+
+    def __exit__(self, *exc):
+        self.f.close()
+
+
+def generate(only=None, refresh=False, login=False):
+    """Re-evaluate policies and rewrite the spec.
+
+    only: usernames to re-evaluate; None = every user already in the spec.
+    Without login, users not in the spec yet (no container) are ignored and
+    a failing policy keeps the user's previous entry. With login
+    (create_docker.py) the users are added and policy errors are raised: a
+    container must not start with a policy that could not be evaluated.
+
+    Policies (which may query remote services) are evaluated without holding
+    the lock; the results are merged into the current spec under the lock.
+    Returns {user: (old_alloc, new_alloc)} for the evaluated users;
+    new_alloc None = user removed (account gone)."""
+    nv = load_nvidia_src(refresh)
+    with _Lock():
+        known = set(read_spec_devices())
+    if login:
+        targets = set(only)
+    else:
+        targets = known if only is None else set(only) & known
+    evaluated = {}
+    for name in sorted(targets):
+        if not USERNAME_RE.fullmatch(name):
+            log("WARNING: invalid username {!r} skipped".format(name))
+            continue
+        try:
+            user = user_policy.get_user(name)
+        except KeyError:
+            log("WARNING: user {} no longer exists, removed from the spec".format(name))
+            evaluated[name] = None
+            continue
+        try:
+            evaluated[name] = build_device(user, nv)
+        except Exception as e:
+            if login:
+                raise
+            log("ERROR: {}: policy evaluation failed, keeping previous allocation: {!r}".format(name, e))
+    with _Lock():
+        devices, state = read_spec_devices(), read_state()
+        result = {}
+        for name, val in evaluated.items():
+            old = state.get(name)
+            if val is None:
+                devices.pop(name, None)
+                state.pop(name, None)
+                result[name] = (old, None)
+            else:
+                devices[name], state[name] = val
+                result[name] = (old, val[1])
+        write_spec(devices, nv)
+        write_json_atomic(STATE_PATH, state, 0o600)
+    return result
 
 
 def ensure_user(username):
@@ -237,21 +296,74 @@ def ensure_user(username):
     policy errors."""
     if not engine_util.cdi_enabled():
         return False
-    _, new = generate(only=[username])
-    return username in new
+    result = generate(only=[username], login=True)
+    return result.get(username, (None, None))[1] is not None
+
+
+# ---------------------------------------------------------------- changes
+
+def make_change(username, base, new):
+    """What `new` takes away from / adds to `base` (the allocation the
+    running container has). Passed to restart_policy()."""
+    base = base or {}
+    bg, ng = set(base.get("gpus", [])), set(new.get("gpus", []))
+    bm = {tuple(m) for m in base.get("mounts", [])}
+    nm = {tuple(m) for m in new.get("mounts", [])}
+    return SimpleNamespace(
+        user=username, first=not base,
+        old_gpus=sort_gpus(bg), new_gpus=sort_gpus(ng),
+        removed=sort_gpus(bg - ng), added=sort_gpus(ng - bg),
+        old_mounts=sorted(bm), new_mounts=sorted(nm),
+        mounts_removed=sorted(bm - nm), mounts_added=sorted(nm - bm))
+
+
+def describe_gpus(gpus):
+    return "GPU " + ",".join(gpus) if gpus else "no GPU"
+
+
+def describe_mount(m):
+    src, dst, mode = m
+    return "{}:{}".format(src if src == dst else src + "->" + dst, mode)
+
+
+def describe_change(ch):
+    if ch.first:
+        return "new: {}, {}".format(describe_gpus(ch.new_gpus),
+                                    " ".join(map(describe_mount, ch.new_mounts)) or "no mounts")
+    parts = []
+    if ch.removed or ch.added:
+        parts.append("{} -> {}".format(describe_gpus(ch.old_gpus), describe_gpus(ch.new_gpus)))
+    parts += ["-" + describe_mount(m) for m in ch.mounts_removed]
+    parts += ["+" + describe_mount(m) for m in ch.mounts_added]
+    return ", ".join(parts) or "driver / device edits changed"
 
 
 # ---------------------------------------------------------------- containers
 
 def container_state(username):
-    """None if no container, else (uses_cdi_label, running)."""
-    fmt = '{{index .Config.Labels "' + CONTAINER_LABEL + '"}}|{{.State.Running}}'
+    """None if no container, else (uses_cdi_label, running, started_at epoch)."""
+    fmt = '{{index .Config.Labels "' + CONTAINER_LABEL + '"}}|{{.State.Running}}|{{.State.StartedAt}}'
     r = subprocess.run(engine_util.engine_cmd() + ["inspect", "-f", fmt, "docker-" + username],
                        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
     if r.returncode != 0:
         return None
-    label, _, running = r.stdout.strip().partition("|")
-    return label == "user", running == "true"
+    label, running, started = (r.stdout.strip().split("|") + ["", ""])[:3]
+    return label == "user", running == "true", parse_time(started)
+
+
+def parse_time(value):
+    # docker: 2026-12-13T21:45:36.105369666Z, podman: ...+08:00 (or a space form)
+    m = re.match(r"(\d{4}-\d\d-\d\d)[T ](\d\d:\d\d:\d\d)(?:\.(\d+))?\s*(Z|[+-]\d\d:?\d\d)?", value or "")
+    if not m:
+        return 0.0
+    tz = (m.group(4) or "Z").replace("Z", "+00:00")
+    if ":" not in tz:
+        tz = tz[:3] + ":" + tz[3:]
+    frac = (m.group(3) or "0")[:6].ljust(6, "0")
+    try:
+        return datetime.datetime.fromisoformat("{}T{}.{}{}".format(m.group(1), m.group(2), frac, tz)).timestamp()
+    except ValueError:
+        return 0.0
 
 
 def restart_container(username):
@@ -260,78 +372,70 @@ def restart_container(username):
     return subprocess.call(engine_util.engine_cmd() + ["start", "docker-" + username]) == 0
 
 
-def describe_gpus(edits):
-    nodes = [n["path"] for n in edits.get("deviceNodes", [])
-             if re.fullmatch(r"/dev/nvidia\d+", n["path"])]
-    if not edits.get("deviceNodes"):
-        return "no GPU"
-    if not nodes:
-        return "MIG / other devices"
-    return "GPU " + ",".join(sorted((p[len("/dev/nvidia"):] for p in nodes), key=int))
-
-
-def describe_mounts(edits):
-    out = []
-    for m in edits.get("mounts", []):
-        mode = next((k for k, v in MOUNT_OPTIONS.items() if v == m.get("options")), None)
-        if mode is None:
-            continue  # driver mounts injected by nvidia-ctk
-        src, dst = m["hostPath"], m["containerPath"]
-        out.append("{}:{}".format(src if src == dst else src + "->" + dst, mode))
-    return out
-
-
-def describe_changes(old, new):
-    if old is None:
-        return "new: {}, {}".format(describe_gpus(new), " ".join(describe_mounts(new)) or "no mounts")
-    parts = []
-    if describe_gpus(old) != describe_gpus(new):
-        parts.append("{} -> {}".format(describe_gpus(old), describe_gpus(new)))
-    om, nm = describe_mounts(old), describe_mounts(new)
-    parts += ["-" + m for m in om if m not in nm] + ["+" + m for m in nm if m not in om]
-    return ", ".join(parts) or "driver / device edits changed"
-
-
-def cmd_apply(refresh, restart):
-    old, new = generate(refresh=refresh)
-    changed = sorted(u for u in new if old.get(u) != new[u])
-    if not changed:
-        print("nothing changed")
-        return 0
+def cmd_apply(users, refresh, restart):
+    results = generate(only=users, refresh=refresh)
+    for u in users or []:
+        if u not in results:
+            print("{}: not in the spec (no container started through the hub yet), nothing to do".format(u))
     rc = 0
-    for u in changed:
-        print("{}: {}".format(u, describe_changes(old.get(u), new[u])))
+    changed = False
+    for u, (old, new) in sorted(results.items()):
+        if new is None:
+            print("{}: account removed, dropped from the spec".format(u))
+            changed = True
+            continue
+        if old == new:
+            continue
+        changed = True
+        ch = make_change(u, old, new)
+        print("{}: {}".format(u, describe_change(ch)))
         state = container_state(u)
         if state is None:
             continue
-        uses_cdi, running = state
+        uses_cdi, running, _ = state
         if not uses_cdi:
             print("  container docker-{} was created before per-user CDI and keeps its old GPUs/mounts;"
                   " recreate it once (util/delete_docker.py) to make it follow the policy".format(u))
-        elif not running:
+            continue
+        if not running:
             print("  container is stopped, takes effect at next start")
+            continue
+        try:
+            decision = user_policy.restart_policy(ch)
+        except Exception as e:
+            print("  ERROR: restart_policy failed, not restarting: {!r}".format(e))
+            rc = 1
+            continue
+        if decision is None:
+            print("  takes effect at the next container start (restart_policy: no restart)")
         elif not restart:
-            print("  running, takes effect at next restart (--no-restart given)")
+            print("  restart_policy asks for a restart, skipped (--no-restart)")
         else:
+            if decision > 0:
+                print("  restart_policy asks for {:.0f}s grace: grace periods are handled by"
+                      " cshub-policy-watch, restarting now".format(decision))
             print("  restarting docker-{}".format(u))
             if not restart_container(u):
                 print("  ERROR: failed to start docker-{}".format(u))
                 rc = 1
+    if not changed:
+        print("nothing changed")
     return rc
 
 
 def cmd_show():
-    devices = read_spec_devices()
+    devices, state = read_spec_devices(), read_state()
     for u in sorted(devices):
-        state = container_state(u)
-        if state is None:
+        st = container_state(u)
+        if st is None:
             note = "no container"
         else:
-            note = ("cdi" if state[0] else "legacy, fixed at creation") + (", running" if state[1] else ", stopped")
+            note = ("cdi" if st[0] else "legacy, fixed at creation") + (", running" if st[1] else ", stopped")
+        alloc = state.get(u, {})
         print("{}  [{}]".format(u, note))
-        print("    {}".format(describe_gpus(devices[u])))
-        for m in describe_mounts(devices[u]):
-            print("    " + m)
+        print("    {}".format(describe_gpus(alloc.get("gpus", []))))
+        for m in alloc.get("mounts", []):
+            print("    " + describe_mount(m))
     return 0
 
 
@@ -339,11 +443,18 @@ def main(argv):
     if os.geteuid() != 0:
         log("must run as root")
         return 1
-    usage = "usage: user_cdi.py apply [--refresh] [--no-restart] | generate [--refresh] | show"
+    usage = "usage: user_cdi.py apply [--user NAME ...] [--refresh] [--no-restart] | generate [--refresh] | show"
     if not argv or argv[0] not in ("apply", "generate", "show"):
         log(usage)
         return 2
-    cmd, flags = argv[0], set(argv[1:])
+    cmd, rest = argv[0], argv[1:]
+    users, flags = [], set()
+    while rest:
+        a = rest.pop(0)
+        if a == "--user" and cmd == "apply" and rest:
+            users.append(rest.pop(0))
+        else:
+            flags.add(a)
     allowed = {"apply": {"--refresh", "--no-restart"}, "generate": {"--refresh"}, "show": set()}[cmd]
     if flags - allowed:
         log("unknown option: " + " ".join(sorted(flags - allowed)) + "\n" + usage)
@@ -353,7 +464,7 @@ def main(argv):
     if cmd == "generate":
         generate(refresh="--refresh" in flags)
         return 0
-    return cmd_apply("--refresh" in flags, "--no-restart" not in flags)
+    return cmd_apply(users or None, "--refresh" in flags, "--no-restart" not in flags)
 
 
 if __name__ == "__main__":

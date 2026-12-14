@@ -84,10 +84,10 @@ sudo ./install.sh -hp=yes -hps=yes -pq=yes -st=yes -jph=yes -pip3=yes -c=yes -d=
 
 | 檔案(從哪複製) | 函式 | 回傳 |
 |---|---|---|
-| ```/etc/code-server-hub/conf_gpu.py```(```example.conf_gpu.py```) | ```get_gpus(user)``` | ```"all"```或GPU編號/UUID的list(```[]```=不給GPU) |
+| ```/etc/code-server-hub/conf_gpu.py```(```example.conf_gpu.py```) | ```get_gpus(user)```<br>可選：```watch_gpus(hub)```、```restart_policy(change)```、```notify_user(name, text)``` | ```"all"```或GPU編號/UUID的list(```[]```=不給GPU)。可選函數見[GPU分配推送](#gpu分配推送-cshub-policy-watch) |
 | ```/etc/code-server-hub/conf_storage.py```(```example.conf_storage.py```) | ```get_mounts(user)``` | ```{"rw": [...], "ro": [...], "rro": [...]}```，每項為```"/path"```或```("/host", "/容器內路徑")``` |
 
-```user```有```.name .uid .gid .gids .groups .home```。因為是一般Python，可以依群組判斷、呼叫外部排程API等(見範例檔)。
+```user```有```.name .uid .gid .gids .groups .home .hostname .mirror_gpus```。因為是一般Python，可以依群組判斷、呼叫外部排程API等(見範例檔)。
 ```python
 def get_gpus(user):
     if user.name == "hujk":
@@ -102,15 +102,45 @@ def get_gpus(user):
 
 **不重建image、不重啟daemon就能生效。** 每個容器建立時只帶一個固定的per-user [CDI](https://github.com/cncf-tags/container-device-interface)裝置名稱```--device code-server-hub.local/user=<使用者名稱>```。```util/user_cdi.py```會產生```/etc/cdi/code-server-hub.json```把這個名稱展開成該使用者的GPU和bind mount，docker和podman都在**每次容器啟動時**才解析CDI名稱。使用者每次透過hub啟動容器時都會重新eval政策；要讓執行中的容器套用變更：
 ```bash
-sudo python3 /etc/code-server-hub/util/user_cdi.py apply   # 重新eval所有人，只重啟有變動且正在執行的容器
+sudo python3 /etc/code-server-hub/util/user_cdi.py apply   # 重新eval所有人，依restart_policy()重啟正在執行的容器
+sudo python3 /etc/code-server-hub/util/user_cdi.py apply --user alice   # 只處理alice
 sudo python3 /etc/code-server-hub/util/user_cdi.py show    # 查看每個使用者目前的GPU與掛載
 ```
-其他使用者完全不受影響。```apply --no-restart```只更新spec，等容器下次啟動才生效。升級驅動或增減GPU後加上```--refresh```(```initgpu.service```開機時也會自動做)。```apply```時某個使用者的政策丟例外，該使用者維持上一次的分配。
+預設在GPU或掛載被拿走時重啟容器；只有增加時等容器下次啟動才生效(見下方```restart_policy```)。其他使用者完全不受影響。```apply --no-restart```只更新spec，等容器下次啟動才生效。升級驅動或增減GPU後加上```--refresh```(```initgpu.service```開機時也會自動做)。```apply```時某個使用者的政策丟例外，該使用者維持上一次的分配。
 * 需要podman >= 5，或docker >= 25且開啟CDI(新版預設開啟；```install.sh```會在```daemon.json```設定```"features": {"cdi": true}```)。不符合時GPU與掛載在建立容器時就固定。
 * ```docker inspect```看不到CDI加的掛載，請用```user_cdi.py show```。
 * 自己放進```/etc/cdi```、```/var/run/cdi```的檔案要小心：dockerd每次變動都會重新讀取這些目錄，而CDI解析器有些bug會讓**整個daemon直接panic**，而不是拒絕該spec(docker 29.x遇到單一字元的vendor或class名稱，例如```example.com/m```，就會panic)。放進去之前先驗證，用原子寫入(先寫檔名不是```.json```/```.yaml```結尾的暫存檔再```mv```)，```user_cdi.py```就是這樣做；並在```daemon.json```開```"live-restore": true```，讓dockerd掛掉時容器繼續執行。
 * 此功能之前建立的容器會維持原本固定的GPU與掛載(```user_cdi.py show```會標示```legacy```)，需要用```util/delete_docker.py```重建一次。
 * 執行中的容器無法熱插拔GPU或掛載，必須重啟容器。
+
+#### GPU分配推送: cshub-policy-watch
+帳號系統修改某個使用者的GPU時，服務```cshub-policy-watch```(```util/policy_watch.py```，由```install.sh```安裝)會立刻套用：
+
+1. 在背景執行```conf_gpu.py```的```watch_gpus(hub)```。這個函數從帳號系統接收本機的GPU分配，用```hub.snapshot({user: gpus, ...}, version)```/```hub.update(user, gpus, version)```交給服務。分配會存在```/var/lib/code-server-hub/gpu-mirror.json```，```get_gpus(user)```裡可以用```user.mirror_gpus```讀到，登入時也一樣。函數丟例外或結束時會以退避方式重新執行；```conf_gpu.py```被修改時會設定```hub.stopping```，請盡快結束。
+2. 有變動的使用者會重新eval(2秒去抖動)，對每個執行中的容器由```restart_policy(change)```決定：```None```=不重啟(下次啟動才生效)、```0```=立刻重啟、```N```=N秒後重啟。寬限期間分配又恢復的話會取消重啟；期間使用者自己重啟過容器的話就不再重啟。每個步驟都會呼叫```notify_user(name, text)```(預設只記log)。
+3. 每10分鐘仍會重新eval所有人，所以漏掉的推送(主機關機、連線中斷)最後還是會套用。沒有定義```watch_gpus```時只會做這個定時對帳。
+
+```change```有```.user .old_gpus .new_gpus .removed .added .old_mounts .new_mounts .mounts_removed .mounts_added```。預設政策：GPU或掛載被拿走時立刻重啟，只有增加時不重啟：
+```python
+def restart_policy(change):
+    if change.removed or change.mounts_removed:
+        return 300        # 給5分鐘存checkpoint
+    return None           # 「有變動就重啟」：return 0 if change.added else None
+```
+日誌：```journalctl -u cshub-policy-watch -f```。
+
+**```example.conf_gpu.py```使用的協定**(HTTP long-poll，只用Python標準函式庫)。主機只用hostname表明身份：帳號系統只提供資訊。**請用https提供服務**：從它來的分配會被直接採用，假冒的伺服器就能發放GPU。
+
+| 請求 | 回應 |
+|---|---|
+| ```GET /gpus?host=<hostname>&user=<name>``` | ```{"gpus": [0, 1]}```：單一使用者，鏡像裡還沒有該使用者時使用 |
+| ```GET /gpus?host=<hostname>&wait=50```(沒有```since```，或伺服器無法提供該```since```之後的變動) | 快照，立即回應：```{"version": 120, "users": {"alice": [0, 1], "bob": []}}``` |
+| ```GET /gpus?host=<hostname>&since=120&wait=50``` | version 120之後一有變動就回```{"version": 121, "changes": {"alice": [0]}}```；```wait```秒內沒變動則回```{"version": 120, "changes": {}}``` |
+
+* ```gpus```：```"all"```，或**本機**的GPU編號/UUID list(```[]```=不給GPU)。```changes```裡的```null```代表把該使用者從鏡像移除。
+* ```version```：每次變動遞增。比已知版本舊的update會被忽略；快照一律接受，所以伺服器重啟、計數器歸零也沒問題。
+* 快照裡沒有的使用者會從鏡像移除，之後```get_gpus```會改用```&user=```查詢。
+* 換成其他傳輸方式(WebSocket、SSE、message queue)也一樣，只要改```watch_gpus```。
 
 ### 如果想要安裝在自己VPS用，我推薦的安裝參數
 #### 最小安裝

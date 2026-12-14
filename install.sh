@@ -593,6 +593,11 @@ EOF
         ${ENGINE} pull $(python3 /etc/code-server-hub/util/get_docker_image_name.py)
     fi
 
+    # applies pushed / periodic policy changes (util/policy_watch.py)
+    ln -sf /etc/code-server-hub/util/cshub-policy-watch.service /etc/systemd/system/cshub-policy-watch.service
+    systemctl daemon-reload
+    systemctl enable --now cshub-policy-watch || echo "WARNING: failed to start cshub-policy-watch"
+
     cd /etc/code-server-hub
     ln -s /etc/code-server-hub/code-hub-docker            /etc/code-server-hub/util/openresty/conf/sites-enabled/code-hub-docker.conf
     if [[ $HOMEPGE =~ [yY].* ]] && [[ $DOCKER =~ [yYpP].* ]]; then

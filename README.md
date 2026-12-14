@@ -82,10 +82,10 @@ Which GPUs and host directories each user's container gets is site policy, so it
 
 | file (copy from) | function | returns |
 |---|---|---|
-| ```/etc/code-server-hub/conf_gpu.py``` (```example.conf_gpu.py```) | ```get_gpus(user)``` | ```"all"```, or a list of GPU indices / UUIDs (```[]``` = no GPU) |
+| ```/etc/code-server-hub/conf_gpu.py``` (```example.conf_gpu.py```) | ```get_gpus(user)```<br>optional: ```watch_gpus(hub)```, ```restart_policy(change)```, ```notify_user(name, text)``` | ```"all"```, or a list of GPU indices / UUIDs (```[]``` = no GPU). See [GPU allocation push](#gpu-allocation-push-cshub-policy-watch) for the optional ones |
 | ```/etc/code-server-hub/conf_storage.py``` (```example.conf_storage.py```) | ```get_mounts(user)``` | ```{"rw": [...], "ro": [...], "rro": [...]}```, entries ```"/path"``` or ```("/host", "/in/container")``` |
 
-```user``` has ```.name .uid .gid .gids .groups .home```. It's plain Python, so the policy can look at groups, call an external scheduler API, etc. (see the examples).
+```user``` has ```.name .uid .gid .gids .groups .home .hostname .mirror_gpus```. It's plain Python, so the policy can look at groups, call an external scheduler API, etc. (see the examples).
 ```python
 def get_gpus(user):
     if user.name == "hujk":
@@ -100,15 +100,45 @@ def get_gpus(user):
 
 **Changes apply without rebuilding images or restarting the daemon.** Each container is created with one stable per-user [CDI](https://github.com/cncf-tags/container-device-interface) device, ```--device code-server-hub.local/user=<username>```. ```util/user_cdi.py``` writes ```/etc/cdi/code-server-hub.json```, where that name expands to the user's GPUs and bind mounts, and docker / podman resolve CDI names every time a container starts. The policy of a user is evaluated again each time the hub starts their container; to push a change to running containers:
 ```bash
-sudo python3 /etc/code-server-hub/util/user_cdi.py apply   # re-evaluate everyone, restart only the running containers that changed
+sudo python3 /etc/code-server-hub/util/user_cdi.py apply   # re-evaluate everyone, restart running containers as restart_policy() says
+sudo python3 /etc/code-server-hub/util/user_cdi.py apply --user alice   # only alice
 sudo python3 /etc/code-server-hub/util/user_cdi.py show    # current GPUs and mounts per user
 ```
-Other users are not affected. ```apply --no-restart``` lets changes take effect at each container's next start; add ```--refresh``` after a driver upgrade or GPU change (```initgpu.service``` also does this at boot). If a user's policy raises during ```apply```, that user keeps the previous allocation.
+By default a container is restarted when GPUs or mounts were taken away; additions apply at its next start (see ```restart_policy``` below). Other users are not affected. ```apply --no-restart``` lets changes take effect at each container's next start; add ```--refresh``` after a driver upgrade or GPU change (```initgpu.service``` also does this at boot). If a user's policy raises during ```apply```, that user keeps the previous allocation.
 * Requires podman >= 5, or docker >= 25 with CDI enabled (default in recent releases; ```install.sh``` sets ```"features": {"cdi": true}``` in ```daemon.json```). Otherwise GPUs and mounts are fixed when the container is created.
 * CDI mounts are not listed by ```docker inspect```, use ```user_cdi.py show```.
 * Be careful with your own files in ```/etc/cdi``` / ```/var/run/cdi```: dockerd re-reads these dirs on every change, and some CDI parser bugs crash the **whole daemon** instead of rejecting the spec (docker 29.x panics on a one-character vendor or class name such as ```example.com/m```). Validate a spec before installing it, write it atomically (temp file not ending in ```.json```/```.yaml```, then ```mv```) as ```user_cdi.py``` does, and set ```"live-restore": true``` in ```daemon.json``` so containers keep running if dockerd dies.
 * Containers created before this feature keep their fixed GPUs and mounts (```user_cdi.py show``` marks them ```legacy```): recreate them once with ```util/delete_docker.py```.
 * A running container cannot change GPUs or mounts live; it must be restarted.
+
+#### GPU allocation push: cshub-policy-watch
+When the account system changes a user's GPUs, the service ```cshub-policy-watch``` (```util/policy_watch.py```, installed by ```install.sh```) applies it right away:
+
+1. It runs ```watch_gpus(hub)``` from ```conf_gpu.py``` in the background. That function receives this host's allocations from the account system and hands them over with ```hub.snapshot({user: gpus, ...}, version)``` / ```hub.update(user, gpus, version)```. They are kept in ```/var/lib/code-server-hub/gpu-mirror.json``` and show up as ```user.mirror_gpus``` in ```get_gpus(user)```, at login too. If it raises or returns it is restarted with backoff; when ```conf_gpu.py``` changes ```hub.stopping``` is set, return soon after.
+2. Changed users are re-evaluated (2 s debounce) and for each running container ```restart_policy(change)``` decides: ```None``` keeps it running (the change applies at the next start), ```0``` restarts now, ```N``` restarts after N seconds. If the allocation comes back before the grace period ends, the restart is cancelled; if the user restarted the container meanwhile, nothing is done. ```notify_user(name, text)``` is told about each step (default: log only).
+3. Every 10 minutes all users are re-evaluated anyway, so missed pushes (host down, connection lost) still apply. Without ```watch_gpus``` only this periodic reconcile runs.
+
+```change``` has ```.user .old_gpus .new_gpus .removed .added .old_mounts .new_mounts .mounts_removed .mounts_added```. The default policy restarts at once when GPUs or mounts were taken away and doesn't restart for additions:
+```python
+def restart_policy(change):
+    if change.removed or change.mounts_removed:
+        return 300        # 5 minutes to save a checkpoint
+    return None           # "restart on any change": return 0 if change.added else None
+```
+Logs: ```journalctl -u cshub-policy-watch -f```.
+
+**Protocol used by ```example.conf_gpu.py```** (HTTP long-poll, Python stdlib only). The host only identifies itself with its hostname: the account system only hands out information. **Serve it over https**: allocations coming from it are trusted, so a spoofed server could hand out GPUs.
+
+| request | response |
+|---|---|
+| ```GET /gpus?host=<hostname>&user=<name>``` | ```{"gpus": [0, 1]}```: one user, used when the mirror doesn't know the user yet |
+| ```GET /gpus?host=<hostname>&wait=50``` (no ```since```, or a ```since``` the server can't serve) | snapshot: ```{"version": 120, "users": {"alice": [0, 1], "bob": []}}```, right away |
+| ```GET /gpus?host=<hostname>&since=120&wait=50``` | ```{"version": 121, "changes": {"alice": [0]}}``` as soon as something changed after version 120, or ```{"version": 120, "changes": {}}``` after ```wait``` seconds |
+
+* ```gpus```: ```"all"```, or a list of GPU indices / UUIDs of **this host** (```[]``` = no GPU). ```null``` in ```changes``` drops the user from the mirror.
+* ```version```: increases with every change. Updates older than the last version seen are ignored; a snapshot is always accepted, so restarting the server with a reset counter is fine.
+* Users missing from a snapshot are dropped from the mirror; ```get_gpus``` then asks with ```&user=```.
+* Any other transport (WebSocket, SSE, a message queue) works the same way: only ```watch_gpus``` changes.
 
 ### If you want to install at your own server, this is the paramater I suggest.
 #### Minimal installatoin

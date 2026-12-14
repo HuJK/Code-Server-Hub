@@ -1,0 +1,13 @@
+[Unit]
+Description=Code-Server-Hub policy watch (push / reconcile per-user GPUs and mounts)
+After=network-online.target docker.service podman.socket
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 /etc/code-server-hub/util/policy_watch.py
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

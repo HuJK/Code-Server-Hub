@@ -6,6 +6,8 @@ rm -r /etc/servstat || true
 rm -r /etc/systemd/system/cshub-openresty.service || true
 rm -r /etc/systemd/system/jupyterhub.service || true
 rm -r /etc/systemd/system/serverstat.service || true
+systemctl disable --now cshub-policy-watch   || true
+rm -f /etc/systemd/system/cshub-policy-watch.service || true
 rm -r /etc/systemd/system/initgpu.service    || true
 rm -f /etc/cdi/code-server-hub.json           || true
 rm -r /var/lib/code-server-hub               || true

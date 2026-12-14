@@ -71,6 +71,13 @@ fi
 # reload in case the unit changed
 systemctl daemon-reload || true
 python3 /etc/code-server-hub/util/user_cdi.py generate --refresh || echo "WARNING: failed to generate per-user CDI spec"
+# policy watch service (docker version installs only)
+if [ -f /etc/code-server-hub/config.json ] && hash $ENGINE 2>/dev/null; then
+    ln -sf /etc/code-server-hub/util/cshub-policy-watch.service /etc/systemd/system/cshub-policy-watch.service
+    systemctl daemon-reload || true
+    systemctl enable cshub-policy-watch || true
+    systemctl restart cshub-policy-watch || echo "WARNING: failed to restart cshub-policy-watch"
+fi
 if [[ $ENGINE == "docker" ]] && hash docker 2>/dev/null && ! docker info --format '{{json .CDISpecDirs}}' 2>/dev/null | grep -q '/etc/cdi'; then
     echo "NOTE: docker CDI is disabled, GPUs and mounts stay fixed per container. To change them without"
     echo "      recreating containers, set '\"features\": {\"cdi\": true}' in /etc/docker/daemon.json"
