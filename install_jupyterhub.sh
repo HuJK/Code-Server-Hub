@@ -37,12 +37,18 @@ $VENV_PATH/bin/nodeenv -p --node=lts
 PATH="$VENV_PATH/bin:$PATH" "$VENV_PATH/bin/npm" install -g --prefix "$VENV_PATH" configurable-http-proxy
 
 # Create systemd service
+# network-online + Restart: at boot the hub checks the proxy through the
+# hostname, which may not resolve or connect yet; without a restart a failed
+# start left the hub down until someone started it by hand
 echo "[Unit]
 Description=Jupyterhub
-After=syslog.target network.target
+Wants=network-online.target
+After=syslog.target network-online.target
 
 [Service]
 User=root
+Restart=on-failure
+RestartSec=10
 WorkingDirectory=/etc/code-server-hub/util/jupyterhub_workdir
 Environment=\"PATH=$VENV_PATH/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin\"
 ExecStart=$VENV_PATH/bin/jupyterhub -f jupyterhub_config.py
