@@ -4,4 +4,5 @@
 # But not these files...
 !.gitignore
 !jupyterhub_config.py
+!pam_limits.py
 !jupyter_conf

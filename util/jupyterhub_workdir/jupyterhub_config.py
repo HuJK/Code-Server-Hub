@@ -21,5 +21,30 @@ c.Spawner.environment = {
     "JUPYTER_CONFIG_DIR": lambda spawner: f"/etc/code-server-hub/util/jupyterhub_workdir/jupyter_conf/{spawner.user.name}",
 }
 c.FileContentsManager.checkpoints_kwargs = {'root_dir': '/tmp/jupyter_checkpoints'}
-c.PAMAuthenticator.open_sessions = True
+# No PAM sessions: JupyterHub opens them in the hub process, so pam_systemd
+# moved the hub into the first user's session scope (ending that session
+# killed the hub and every server) and pam_limits put that user's limits on
+# the hub. The limits are applied per server instead, see pam_limits.py.
+c.PAMAuthenticator.open_sessions = False
+
+import sys
+sys.path.insert(0, '/etc/code-server-hub/util/jupyterhub_workdir')
+import pam_limits
+from jupyterhub.spawner import LocalProcessSpawner
+
+
+class LimitsSpawner(LocalProcessSpawner):
+    def make_preexec_fn(self, name):
+        drop_to_user = super().make_preexec_fn(name)
+        import pwd
+        pw = pwd.getpwnam(name)
+        limits = pam_limits.limits_for(name, os.getgrouplist(name, pw.pw_gid))
+
+        def preexec():
+            pam_limits.apply(limits)   # still root: may also raise limits
+            drop_to_user()
+        return preexec
+
+
+c.JupyterHub.spawner_class = LimitsSpawner
 c.Authenticator.allow_all = True
