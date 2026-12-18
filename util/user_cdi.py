@@ -26,6 +26,7 @@ import re
 import sys
 import json
 import fcntl
+import stat
 import shutil
 import datetime
 import tempfile
@@ -194,6 +195,30 @@ def wrap_hooks_for_userns(edits):
     return dict(edits, hooks=wrapped)
 
 
+def fill_device_nodes(edits):
+    """nvidia-ctk device nodes carry no fileMode/uid/gid, and podman passes
+    none on to the runtime. With --uidmap crun has to create the nodes itself
+    and makes them mode 0000: only container root could open the GPUs
+    ("Failed to initialize NVML: Insufficient Permissions" for the user).
+    Copy them from the host node, like `docker --device` does."""
+    nodes = edits.get("deviceNodes")
+    if not nodes:
+        return edits
+    filled = []
+    for node in nodes:
+        node = dict(node)
+        try:
+            st = os.stat(node.get("hostPath") or node["path"])
+        except OSError:
+            st = None  # not there yet (module not loaded): the runtime fails as before
+        if st is not None and (stat.S_ISCHR(st.st_mode) or stat.S_ISBLK(st.st_mode)):
+            node.setdefault("fileMode", stat.S_IMODE(st.st_mode))
+            node.setdefault("uid", st.st_uid)
+            node.setdefault("gid", st.st_gid)
+        filled.append(node)
+    return dict(edits, deviceNodes=filled)
+
+
 def build_device(user, nv):
     """Evaluate the user's policy -> (CDI edits, allocation). Raises on policy errors."""
     gpu_names, edits = gpu_selection(user, user_policy.get_gpus(user), nv)
@@ -202,6 +227,7 @@ def build_device(user, nv):
                    for src, dst, mode in mounts]
     alloc = {"gpus": gpu_names, "mounts": [list(m) for m in mounts]}
     edits = merge_edits([edits, {"mounts": mount_edits}, {"env": [VOID_ENV]}])
+    edits = fill_device_nodes(edits)
     if userns_hooks_needed():
         edits = wrap_hooks_for_userns(edits)
     return edits, alloc
