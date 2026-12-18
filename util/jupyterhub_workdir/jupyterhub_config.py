@@ -10,6 +10,10 @@ _venv_proxy = [
 ]
 if all(os.path.exists(p) for p in _venv_proxy):
     c.ConfigurableHTTPProxy.command = _venv_proxy
+# /run is emptied at boot: a pid file left in the workdir by an unclean
+# shutdown can name an unrelated process after the reboot, and the hub then
+# treats it as its old proxy
+c.ConfigurableHTTPProxy.pid_file = '/run/jupyterhub-proxy.pid'
 c.JupyterHub.ssl_key = '/etc/code-server-hub/cert/ssl.key'
 c.JupyterHub.ssl_cert = '/etc/code-server-hub/cert/ssl.pem'
 c.Spawner.default_url = '/lab'
