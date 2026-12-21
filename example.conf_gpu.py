@@ -18,10 +18,11 @@
 #                       hub.stopping is set (conf changed); it is restarted
 #                       with backoff when it returns or raises.
 # restart_policy(change) optional. change: .user .old_gpus .new_gpus .removed
-#                       .added .mounts_removed .mounts_added. Return None (keep
-#                       running, applies at next start), 0 (restart now) or
-#                       seconds of grace. Default: restart now when GPUs or
-#                       mounts were taken away, don't restart for additions.
+#                       .added .mounts_removed .mounts_added .gids_removed
+#                       .gids_added. Return None (keep running, applies at next
+#                       start), 0 (restart now) or seconds of grace. Default:
+#                       restart now when GPUs, mounts or groups were taken
+#                       away, don't restart for additions.
 # notify_user(name, text) optional. Default: log only.
 #
 # The example below talks to an account system over HTTP long-poll (stdlib
@@ -69,6 +70,8 @@ def watch_gpus(hub):
 
 
 # def restart_policy(change):
+#     if change.gids_removed:
+#         return 0                          # out of a group: right away
 #     if change.removed or change.mounts_removed:
 #         return 300                        # 5 minutes to save a checkpoint
 #     return None                           # or: return 0 if change.added else None

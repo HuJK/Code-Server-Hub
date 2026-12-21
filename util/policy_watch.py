@@ -16,7 +16,14 @@
 #  * every RECONCILE_SECONDS all users are re-evaluated anyway, so missed
 #    pushes (and changes of conf_storage.py, or with no watch_gpus at all)
 #    still apply.
+#  * group membership counts like GPUs: a container maps the groups its user
+#    was in when it started (podman_idmap_hook.py; user_cdi.mapped_gids() says
+#    which groups count). /etc/group and /etc/passwd
+#    are watched; when the account system changes them, everybody in the spec
+#    is re-evaluated at once, and restart_policy() sees .gids_removed /
+#    .gids_added.
 import os
+import hashlib
 import sys
 import json
 import time
@@ -30,6 +37,8 @@ import user_policy
 
 DEBOUNCE_SECONDS = 2
 RECONCILE_SECONDS = 600
+ACCOUNT_FILES = ("/etc/group", "/etc/passwd")
+ACCOUNT_POLL_SECONDS = 2
 BACKOFF_MAX = 60
 
 
@@ -174,6 +183,41 @@ class Watcher:
             time.sleep(backoff)
             backoff = min(backoff * 2, BACKOFF_MAX)
 
+    # ------------------------------------------------------------ accounts thread
+
+    @staticmethod
+    def _accounts_state():
+        stamps, h = [], hashlib.sha256()
+        for path in ACCOUNT_FILES:
+            try:
+                with open(path, "rb") as f:
+                    stamps.append(os.fstat(f.fileno()).st_mtime_ns)
+                    h.update(f.read())
+            except OSError:
+                stamps.append(None)
+            h.update(b"\0")
+        return tuple(stamps), h.digest()
+
+    def accounts_loop(self):
+        # mtimes first, the content only when they moved: a sync that rewrote
+        # the files unchanged re-evaluates nobody
+        stamps, digest = self._accounts_state()
+        while True:
+            time.sleep(ACCOUNT_POLL_SECONDS)
+            try:
+                now = tuple(os.stat(p).st_mtime_ns if os.path.exists(p) else None for p in ACCOUNT_FILES)
+                if now == stamps:
+                    continue
+                stamps, new = self._accounts_state()
+                if new == digest:
+                    continue
+                digest = new
+                users = set(user_cdi.read_spec_devices())
+                log("accounts changed, re-evaluating {} user(s)".format(len(users)))
+                self.mark(users)
+            except Exception:
+                log("ERROR: watching the account files failed:\n" + traceback.format_exc().rstrip())
+
     # ------------------------------------------------------------ worker
 
     def _evaluate(self, users):
@@ -216,6 +260,9 @@ class Watcher:
             elif ch.added and not ch.first:
                 user_policy.notify_user(name, "GPU {} added; restart your container to use it.".format(
                     ",".join(ch.added)))
+            elif ch.gids_added and not ch.first:
+                user_policy.notify_user(name, "Group {} added; restart your container to use it.".format(
+                    ",".join(map(user_cdi.describe_group, ch.gids_added))))
             return
         if decision <= 0:
             self._pending.pop(name, None)
@@ -230,6 +277,9 @@ class Watcher:
         log("  restarting docker-{}".format(name))
         if ch is not None and ch.removed:
             user_policy.notify_user(name, "Restarting your container: GPU {} taken away.".format(",".join(ch.removed)))
+        if ch is not None and ch.gids_removed:
+            user_policy.notify_user(name, "Restarting your container: no longer in group {}.".format(
+                ",".join(map(user_cdi.describe_group, ch.gids_removed))))
         if not user_cdi.restart_container(name):
             log("  ERROR: failed to start docker-{}".format(name))
 
@@ -249,6 +299,7 @@ class Watcher:
 
     def run(self):
         threading.Thread(target=self.watch_loop, daemon=True).start()
+        threading.Thread(target=self.accounts_loop, daemon=True).start()
         log("cshub-policy-watch started on {}".format(self.hub.hostname))
         while True:
             with self._cv:

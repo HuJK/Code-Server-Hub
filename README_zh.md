@@ -121,10 +121,13 @@ sudo python3 /etc/code-server-hub/util/user_cdi.py show    # 查看每個使用�
 1. 在背景執行```conf_gpu.py```的```watch_gpus(hub)```。這個函數從帳號系統接收本機的GPU分配，用```hub.snapshot({user: gpus, ...}, version)```/```hub.update(user, gpus, version)```交給服務。分配會存在```/var/lib/code-server-hub/gpu-mirror.json```，```get_gpus(user)```裡可以用```user.mirror_gpus```讀到，登入時也一樣。函數丟例外或結束時會以退避方式重新執行；```conf_gpu.py```被修改時會設定```hub.stopping```，請盡快結束。
 2. 有變動的使用者會重新eval(2秒去抖動)，對每個執行中的容器由```restart_policy(change)```決定：```None```=不重啟(下次啟動才生效)、```0```=立刻重啟、```N```=N秒後重啟。寬限期間分配又恢復的話會取消重啟；期間使用者自己重啟過容器的話就不再重啟。每個步驟都會呼叫```notify_user(name, text)```(預設只記log)。
 3. 每10分鐘仍會重新eval所有人，所以漏掉的推送(主機關機、連線中斷)最後還是會套用。沒有定義```watch_gpus```時只會做這個定時對帳。
+4. 群組成員也算(podman且開啟```idmap```)：容器對應的是啟動時使用者所在的群組(由precreate hook ```util/podman_idmap_hook.py```決定)，所以被移出或加入群組要重啟才生效。服務每2秒看一次```/etc/group```與```/etc/passwd```，變了(例如帳號系統同步過來)就重新eval所有人。只算```passthrough_ranges```內、容器真的會對應的群組。
 
-```change```有```.user .old_gpus .new_gpus .removed .added .old_mounts .new_mounts .mounts_removed .mounts_added```。預設政策：GPU或掛載被拿走時立刻重啟，只有增加時不重啟：
+```change```有```.user .old_gpus .new_gpus .removed .added .old_mounts .new_mounts .mounts_removed .mounts_added .gids_removed .gids_added```。預設政策：GPU、掛載或群組被拿走時立刻重啟，只有增加時不重啟：
 ```python
 def restart_policy(change):
+    if change.gids_removed:
+        return 0          # 被移出群組：不能再碰到該群組的檔案
     if change.removed or change.mounts_removed:
         return 300        # 給5分鐘存checkpoint
     return None           # 「有變動就重啟」：return 0 if change.added else None

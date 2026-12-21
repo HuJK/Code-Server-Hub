@@ -29,6 +29,7 @@ import fcntl
 import stat
 import shutil
 import datetime
+import grp
 import tempfile
 import subprocess
 from types import SimpleNamespace
@@ -180,6 +181,19 @@ def userns_hooks_needed():
     return podman_idmap.enabled()
 
 
+def mapped_gids(user):
+    """The host groups the user's container maps: with podman and idmap, the user's
+    groups inside the passthrough ranges (podman_idmap.py, refreshed at every start by
+    util/podman_idmap_hook.py). Joining or leaving any other group changes nothing
+    inside the container, so it must not restart it; without idmap that is every group."""
+    if engine_util.get_engine() != "podman":
+        return []
+    import podman_idmap
+    if not podman_idmap.enabled():
+        return []
+    return sorted({g for g in map(int, user.gids) if podman_idmap.is_passthrough(g)})
+
+
 def wrap_hooks_for_userns(edits):
     """Run createContainer hooks (nvidia-cdi-hook) through util/cdi_userns_hook.py
     as createRuntime hooks, see that file."""
@@ -225,7 +239,10 @@ def build_device(user, nv):
     mounts = user_policy.get_mounts(user)
     mount_edits = [{"hostPath": src, "containerPath": dst, "options": MOUNT_OPTIONS[mode]}
                    for src, dst, mode in mounts]
-    alloc = {"gpus": gpu_names, "mounts": [list(m) for m in mounts]}
+    # The groups the container maps take effect only when it starts: a change restarts
+    # it like a change of GPUs (restart_policy() decides).
+    alloc = {"gpus": gpu_names, "mounts": [list(m) for m in mounts],
+             "gids": mapped_gids(user)}
     edits = merge_edits([edits, {"mounts": mount_edits}, {"env": [VOID_ENV]}])
     edits = fill_device_nodes(edits)
     if userns_hooks_needed():
@@ -365,16 +382,27 @@ def make_change(username, base, new):
     bg, ng = set(base.get("gpus", [])), set(new.get("gpus", []))
     bm = {tuple(m) for m in base.get("mounts", [])}
     nm = {tuple(m) for m in new.get("mounts", [])}
+    # an allocation from before the groups were tracked has none: nothing changed there
+    ngid = set(new.get("gids", []))
+    bgid = set(base["gids"]) if "gids" in base else ngid
     return SimpleNamespace(
         user=username, first=not base,
         old_gpus=sort_gpus(bg), new_gpus=sort_gpus(ng),
         removed=sort_gpus(bg - ng), added=sort_gpus(ng - bg),
         old_mounts=sorted(bm), new_mounts=sorted(nm),
-        mounts_removed=sorted(bm - nm), mounts_added=sorted(nm - bm))
+        mounts_removed=sorted(bm - nm), mounts_added=sorted(nm - bm),
+        gids_removed=sorted(bgid - ngid), gids_added=sorted(ngid - bgid))
 
 
 def describe_gpus(gpus):
     return "GPU " + ",".join(gpus) if gpus else "no GPU"
+
+
+def describe_group(gid):
+    try:
+        return grp.getgrgid(gid).gr_name
+    except KeyError:
+        return str(gid)
 
 
 def describe_mount(m):
@@ -391,6 +419,8 @@ def describe_change(ch):
         parts.append("{} -> {}".format(describe_gpus(ch.old_gpus), describe_gpus(ch.new_gpus)))
     parts += ["-" + describe_mount(m) for m in ch.mounts_removed]
     parts += ["+" + describe_mount(m) for m in ch.mounts_added]
+    parts += ["-group " + describe_group(g) for g in ch.gids_removed]
+    parts += ["+group " + describe_group(g) for g in ch.gids_added]
     return ", ".join(parts) or "driver / device edits changed"
 
 

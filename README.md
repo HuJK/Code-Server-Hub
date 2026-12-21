@@ -119,10 +119,13 @@ When the account system changes a user's GPUs, the service ```cshub-policy-watch
 1. It runs ```watch_gpus(hub)``` from ```conf_gpu.py``` in the background. That function receives this host's allocations from the account system and hands them over with ```hub.snapshot({user: gpus, ...}, version)``` / ```hub.update(user, gpus, version)```. They are kept in ```/var/lib/code-server-hub/gpu-mirror.json``` and show up as ```user.mirror_gpus``` in ```get_gpus(user)```, at login too. If it raises or returns it is restarted with backoff; when ```conf_gpu.py``` changes ```hub.stopping``` is set, return soon after.
 2. Changed users are re-evaluated (2 s debounce) and for each running container ```restart_policy(change)``` decides: ```None``` keeps it running (the change applies at the next start), ```0``` restarts now, ```N``` restarts after N seconds. If the allocation comes back before the grace period ends, the restart is cancelled; if the user restarted the container meanwhile, nothing is done. ```notify_user(name, text)``` is told about each step (default: log only).
 3. Every 10 minutes all users are re-evaluated anyway, so missed pushes (host down, connection lost) still apply. Without ```watch_gpus``` only this periodic reconcile runs.
+4. Group membership counts too (podman with ```idmap```): a container maps the groups its user was in when it started (the precreate hook ```util/podman_idmap_hook.py```), so a group taken away or joined only takes effect when it restarts. The service watches ```/etc/group``` and ```/etc/passwd``` (every 2 s) and re-evaluates everybody when they change, e.g. when the account system syncs them. Only groups inside ```passthrough_ranges``` count, the ones the container maps.
 
-```change``` has ```.user .old_gpus .new_gpus .removed .added .old_mounts .new_mounts .mounts_removed .mounts_added```. The default policy restarts at once when GPUs or mounts were taken away and doesn't restart for additions:
+```change``` has ```.user .old_gpus .new_gpus .removed .added .old_mounts .new_mounts .mounts_removed .mounts_added .gids_removed .gids_added```. The default policy restarts at once when GPUs, mounts or groups were taken away and doesn't restart for additions:
 ```python
 def restart_policy(change):
+    if change.gids_removed:
+        return 0          # out of a group: its files must not stay reachable
     if change.removed or change.mounts_removed:
         return 300        # 5 minutes to save a checkpoint
     return None           # "restart on any change": return 0 if change.added else None

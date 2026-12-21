@@ -178,9 +178,9 @@ def default_mounts(user):
 
 
 def default_restart_policy(change):
-    """Restart right away when something was taken away (GPUs or mounts),
-    defer pure additions to the next container start."""
-    if change.removed or change.mounts_removed:
+    """Restart right away when something was taken away (GPUs, mounts or
+    groups), defer pure additions to the next container start."""
+    if change.removed or change.mounts_removed or change.gids_removed:
         return 0
     return None
 
