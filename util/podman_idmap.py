@@ -68,15 +68,17 @@ def build_id_map(passthrough_ids):
         raise ValueError("{} map entries exceed the kernel limit of {} (UID_GID_MAP_MAX_EXTENTS)".format(len(entries), MAX_EXTENTS))
     return entries
 
-def idmap_args(uid, gid, supplementary_gids):
+def uid_map(uid):
     uid = int(uid)
-    gid = int(gid)
-    supplementary_gids = [int(g) for g in supplementary_gids]
     if not is_passthrough(uid):
         raise ValueError(
             "uid {} is not inside the passthrough ranges {}, refuse to start container. "
             "Recreate the user with a uid inside the ranges, or adjust idmap.passthrough_ranges "
             "(or set idmap.enable=false) in /etc/code-server-hub/config.json".format(uid, PASSTHROUGH_RANGES))
+    return build_id_map([uid])
+
+def gid_map(gid, supplementary_gids):
+    gid = int(gid)
     if not is_passthrough(gid):
         raise ValueError(
             "primary gid {} is not inside the passthrough ranges {}, refuse to start container. "
@@ -84,10 +86,15 @@ def idmap_args(uid, gid, supplementary_gids):
             "in /etc/code-server-hub/config.json".format(gid, PASSTHROUGH_RANGES))
     # only GIDs the user actually holds are identity mapped; system groups
     # like sudo/docker/adm are host level permissions and must not leak in
-    gids = [g for g in supplementary_gids + [gid] if is_passthrough(g)]
+    gids = [g for g in [int(g) for g in supplementary_gids] + [gid] if is_passthrough(g)]
+    return build_id_map(gids)
+
+def idmap_args(uid, gid, supplementary_gids):
+    # fixed at container creation; util/podman_idmap_hook.py refreshes the
+    # gid map from the user's current groups at every container start
     args = []
-    for c, h, n in build_id_map([uid]):
+    for c, h, n in uid_map(uid):
         args += ["--uidmap", "{}:{}:{}".format(c, h, n)]
-    for c, h, n in build_id_map(gids):
+    for c, h, n in gid_map(gid, supplementary_gids):
         args += ["--gidmap", "{}:{}:{}".format(c, h, n)]
     return args

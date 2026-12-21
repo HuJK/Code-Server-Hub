@@ -469,6 +469,11 @@ runtime = "crun"
 [engine.runtimes]
 crun = ["/usr/local/bin/crun", "/usr/bin/crun"]
 EOF
+        # refresh each user container's gid map from the user's current host
+        # groups at every start (util/podman_idmap_hook.py). The static podman
+        # reads hooks only from /usr/share/containers/oci/hooks.d by default
+        mkdir -p /usr/share/containers/oci/hooks.d
+        install -m 644 /etc/code-server-hub/util/podman-idmap-hook.json /usr/share/containers/oci/hooks.d/50-code-server-hub-idmap.json
 
         # podman.socket provides the docker-compatible API used by portainer.
         # www-data does not need any group/sudo access to the engine itself:

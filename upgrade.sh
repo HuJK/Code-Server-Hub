@@ -66,6 +66,12 @@ if hash $ENGINE 2>/dev/null; then
     $ENGINE pull $image_name
 fi
 
+# podman: refresh each user container's gid map at every start (util/podman_idmap_hook.py)
+if [[ $ENGINE == "podman" ]]; then
+    mkdir -p /usr/share/containers/oci/hooks.d
+    install -m 644 /etc/code-server-hub/util/podman-idmap-hook.json /usr/share/containers/oci/hooks.d/50-code-server-hub-idmap.json
+fi
+
 # per-user CDI spec (util/user_cdi.py): re-evaluate conf_gpu.py /
 # conf_storage.py for every user. initgpu.service links into this repo,
 # reload in case the unit changed

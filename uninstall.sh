@@ -10,6 +10,7 @@ systemctl disable --now cshub-policy-watch   || true
 rm -f /etc/systemd/system/cshub-policy-watch.service || true
 rm -r /etc/systemd/system/initgpu.service    || true
 rm -f /etc/cdi/code-server-hub.json           || true
+rm -f /usr/share/containers/oci/hooks.d/50-code-server-hub-idmap.json || true
 rm -r /var/lib/code-server-hub               || true
 
 rm /etc/sudoers.d/code-server-hub || true

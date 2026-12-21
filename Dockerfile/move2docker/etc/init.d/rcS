@@ -34,6 +34,22 @@ sync_user_groups() {
     done
 }
 
+drop_stale_user_groups() {
+    # host groups the user has left: podman's idmap hook no longer maps
+    # their gid, drop the membership too. gids below 1000 belong to the image
+    local keep=" " group_spec group_name gid members
+    for group_spec in $USERGROUPS; do
+        keep+="${group_spec%%:*} "
+    done
+    while IFS=: read -r group_name _ gid members; do
+        [ "$gid" -ge 1000 ] 2>/dev/null || continue
+        [[ "$keep" == *" $gid "* ]] && continue
+        if [[ ",$members," == *",$USERNAME,"* ]]; then
+            gpasswd -d "$USERNAME" "$group_name" || true
+        fi
+    done < /etc/group
+}
+
 sync_extra_container_groups() {
     local group_name
 
@@ -53,6 +69,7 @@ sync_user_identity() {
 
     groupmod -g "$USERGID" "$USERNAME" || true
     sync_user_groups
+    drop_stale_user_groups
     sync_extra_container_groups
 }
 

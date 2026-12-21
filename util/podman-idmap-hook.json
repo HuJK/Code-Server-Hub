@@ -1,0 +1,10 @@
+{
+  "version": "1.0.0",
+  "hook": {
+    "path": "/usr/bin/python3",
+    "args": ["python3", "-I", "/etc/code-server-hub/util/podman_idmap_hook.py"],
+    "timeout": 10
+  },
+  "when": {"always": true},
+  "stages": ["precreate"]
+}
