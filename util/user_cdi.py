@@ -30,6 +30,8 @@ import stat
 import shutil
 import datetime
 import grp
+import pwd
+import shlex
 import tempfile
 import subprocess
 from types import SimpleNamespace
@@ -452,9 +454,49 @@ def parse_time(value):
         return 0.0
 
 
+ENVSFILE = "/etc/code-server-hub/ENVSFILE"
+
+
+def refresh_envs_groups(username):
+    # The container builds its /etc/group from USERGROUPS in its ENVSFILE at every start
+    # (Dockerfile rcS), but only create_docker.py, at a hub login, writes that file. A restart
+    # from here would bring back the groups of the last login, so the file follows the user's
+    # groups now first. Written in place: it is a single-file bind mount.
+    try:
+        out = subprocess.run(engine_util.engine_cmd() + ["inspect", "docker-" + username, "--format", "{{json .Mounts}}"],
+                             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, universal_newlines=True, check=True).stdout
+        path = next((m.get("Source") for m in json.loads(out) or [] if m.get("Destination") == ENVSFILE), None)
+        if not path:
+            return False
+        pw = pwd.getpwnam(username)
+        gids = [pw.pw_gid] + [g for g in os.getgrouplist(username, pw.pw_gid) if g != pw.pw_gid]
+        names = []
+        for g in gids:
+            try:
+                names.append(grp.getgrgid(g).gr_name)
+            except KeyError:
+                names.append(str(g))
+        line = "USERGROUPS=" + shlex.quote(" ".join("{}:{}".format(g, n) for g, n in zip(gids, names))) + "\n"
+        with open(path, "r+") as f:
+            lines = f.readlines()
+            kept = [l for l in lines if not l.startswith("USERGROUPS=")]
+            at = next((i for i, l in enumerate(lines) if l.startswith("USERGROUPS=")), len(kept))
+            kept.insert(at, line)
+            if kept == lines:
+                return True
+            f.seek(0)
+            f.write("".join(kept))
+            f.truncate()
+        return True
+    except (OSError, KeyError, ValueError, subprocess.CalledProcessError) as e:
+        print("{}: could not refresh the groups in its ENVSFILE: {!r}".format(username, e), file=sys.stderr)
+        return False
+
+
 def restart_container(username):
     # close_docker.sh = stop + docker specific cleanup if stop hangs
     subprocess.call(["/etc/code-server-hub/util/close_docker.sh", username])
+    refresh_envs_groups(username)
     return subprocess.call(engine_util.engine_cmd() + ["start", "docker-" + username]) == 0
 
 
